@@ -274,8 +274,11 @@ int ui_load(const char *name, Image *out) {
     return 0;
 }
 
-#define CMAP_MAX 1200
-#define FCMAP_MAX 1700
+/* 2018 engine srp.pac macros: _filemacro has ~2580 entries, _charafilemacro
+   ~1660 entries; the 2016 tables were smaller (1200/1700).  Keep enough room
+   for both builds so late entries like fm_069_0001 / fm_102_0001 resolve. */
+#define CMAP_MAX 4096
+#define FCMAP_MAX 4096
 typedef struct { char key[52]; char lv[4][52]; int n; } CMap;
 static CMap g_cmap[CMAP_MAX];
 static int g_cmap_n;

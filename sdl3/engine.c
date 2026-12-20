@@ -156,6 +156,62 @@ static int g_seen_cg_n;
 static SeenEnt g_seen_hsc[SEEN_MAX_HSC];
 static int g_seen_hsc_n;
 static int g_seen_loaded;
+static char g_pac_path[600];
+
+/* Persist the two seen tables next to the slot saves (lune_seen.dat), so
+   EXTRA 100% / individually unlocked CGs and scenes survive a restart. */
+static void seen_path(char *dst, size_t n) {
+    static char cached[600];
+    if (!cached[0]) {
+        const char *e = getenv("SIM_SAVE_DIR");
+        if (e && *e) {
+            size_t l = strlen(e);
+            snprintf(cached, sizeof(cached), "%s%sseen.dat", e,
+                     (l && e[l - 1] == '/') ? "" : "/");
+        } else {
+            char dir[512];
+            snprintf(dir, sizeof(dir), "%s", g_pac_path);
+            char *sl = strrchr(dir, '/');
+            if (sl) sl[1] = 0; else dir[0] = 0;
+            snprintf(cached, sizeof(cached), "%ssave/lune_seen.dat", dir);
+        }
+    }
+    snprintf(dst, n, "%s", cached);
+}
+static void seen_save(void) {
+    char path[600];
+    seen_path(path, sizeof(path));
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    unsigned char hdr[12];
+    hdr[0] = 'S'; hdr[1] = 'E'; hdr[2] = 'N'; hdr[3] = '1';
+    uint32_t a = (uint32_t)g_seen_cg_n, b = (uint32_t)g_seen_hsc_n;
+    hdr[4] = a & 0xff; hdr[5] = (a >> 8) & 0xff; hdr[6] = (a >> 16) & 0xff; hdr[7] = (a >> 24) & 0xff;
+    hdr[8] = b & 0xff; hdr[9] = (b >> 8) & 0xff; hdr[10] = (b >> 16) & 0xff; hdr[11] = (b >> 24) & 0xff;
+    fwrite(hdr, 1, sizeof(hdr), f);
+    for (int i = 0; i < g_seen_cg_n; i++) fputc(g_seen_cg[i].on ? 1 : 0, f);
+    for (int i = 0; i < g_seen_hsc_n; i++) fputc(g_seen_hsc[i].on ? 1 : 0, f);
+    fclose(f);
+}
+static void seen_try_load(void) {
+    char path[600];
+    seen_path(path, sizeof(path));
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    unsigned char hdr[12];
+    if (fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr) ||
+        hdr[0] != 'S' || hdr[1] != 'E' || hdr[2] != 'N' || hdr[3] != '1') {
+        fclose(f);
+        return;
+    }
+    uint32_t a = (uint32_t)hdr[4] | ((uint32_t)hdr[5] << 8) | ((uint32_t)hdr[6] << 16) | ((uint32_t)hdr[7] << 24);
+    uint32_t b = (uint32_t)hdr[8] | ((uint32_t)hdr[9] << 8) | ((uint32_t)hdr[10] << 16) | ((uint32_t)hdr[11] << 24);
+    if (a <= (uint32_t)g_seen_cg_n && b <= (uint32_t)g_seen_hsc_n) {
+        for (uint32_t i = 0; i < a; i++) { int c = fgetc(f); if (c == EOF) break; g_seen_cg[i].on = c ? 1 : 0; }
+        for (uint32_t i = 0; i < b; i++) { int c = fgetc(f); if (c == EOF) break; g_seen_hsc[i].on = c ? 1 : 0; }
+    }
+    fclose(f);
+}
 
 static void seen_load(void) {
     if (g_seen_loaded) return;
@@ -178,6 +234,7 @@ static void seen_load(void) {
         memset(e, 0, sizeof(*e));
         snprintf(e->name, sizeof(e->name), "%s", k);
     }
+    seen_try_load();
     if (getenv("SIM_TRACE"))
         fprintf(stderr, "[seen] tables CG=%d HSC=%d\n", g_seen_cg_n, g_seen_hsc_n);
     const char *sim = getenv("SIM_CG_FIRST");
@@ -202,14 +259,16 @@ static int seen_set_cg(const char *name, int on) {
     seen_load();
     int i = seen_find(g_seen_cg, g_seen_cg_n, name);
     if (i < 0) return 0;
-    g_seen_cg[i].on = on ? 1 : 0;
+    int nv = on ? 1 : 0;
+    if (g_seen_cg[i].on != nv) { g_seen_cg[i].on = (unsigned char)nv; seen_save(); }
     return 1;
 }
 static int seen_set_hsc(const char *name, int on) {
     seen_load();
     int i = seen_find(g_seen_hsc, g_seen_hsc_n, name);
     if (i < 0) return 0;
-    g_seen_hsc[i].on = on ? 1 : 0;
+    int nv = on ? 1 : 0;
+    if (g_seen_hsc[i].on != nv) { g_seen_hsc[i].on = (unsigned char)nv; seen_save(); }
     return 1;
 }
 static int seen_get_hsc(const char *name) {
@@ -497,6 +556,7 @@ static void info(const char *msg) {
 }
 
 int vm_init(const char *pac_path) {
+    if (pac_path) { snprintf(g_pac_path, sizeof(g_pac_path), "%s", pac_path); }
     FILE *f = fopen(pac_path, "rb");
     if (!f) { perror("open pac"); return 0; }
     fseek(f, 0, SEEK_END);
@@ -2767,8 +2827,16 @@ int vm_next(Event *ev) {
                 if (n > 0) swap_into(in->data, n, raw);
                 uint8_t v = (n > 0 && raw[0]) ? 1 : 0;
                 seen_load();
-                for (int i = 0; i < g_seen_cg_n; i++) g_seen_cg[i].on = v;
-                for (int i = 0; i < g_seen_hsc_n; i++) g_seen_hsc[i].on = v;
+                int changed = 0;
+                for (int i = 0; i < g_seen_cg_n; i++) {
+                    if (g_seen_cg[i].on != v) changed = 1;
+                    g_seen_cg[i].on = v;
+                }
+                for (int i = 0; i < g_seen_hsc_n; i++) {
+                    if (g_seen_hsc[i].on != v) changed = 1;
+                    g_seen_hsc[i].on = v;
+                }
+                if (changed) seen_save();
                 if (getenv("SIM_TRACE"))
                     fprintf(stderr, "[seen] all flags = %d (CG=%d HSC=%d)\n",
                             v, g_seen_cg_n, g_seen_hsc_n);
