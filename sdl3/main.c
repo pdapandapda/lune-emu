@@ -148,6 +148,17 @@ static Uint64 g_side_fade_t0;
 static int g_side_hover = -1;
 static int g_side_pressed;
 static int g_want_exit = 0;
+
+/* official confirmation dialog (sys_message_base_01 = exit,
+   sys_message_base_02 = return to title) shown for TITLE/EXIT buttons,
+   script G40/0000 (title END) and window-close requests */
+static int g_confirm_kind = 0; /* 0 none, 1 exit, 2 title */
+static int g_confirm_press = -1;
+static void confirm_open(int kind);
+static void confirm_no(void);
+static void confirm_yes(void);
+static int confirm_hit(float mx, float my);
+static void draw_confirm_dialog(void);
 static void side_menu_close_immediate(void);
 static int g_bar_w, g_bar_h, g_bar_gx, g_bar_gy;
 /* 2018 build TWB layouts (driven by TEXT_BUTTON_TYPE_01/02):
@@ -1331,9 +1342,9 @@ static void mapmenu_activate(const char *a) {
         g_sys_open = 1;
         g_sys_page = 1;
     } else if (strcasecmp(a, "TITLE") == 0) {
-        g_want_title = 1;
+        confirm_open(2);
     } else if (strcasecmp(a, "EXIT") == 0) {
-        g_want_exit = 1;
+        confirm_open(1);
     }
     if (getenv("SIM_TRACE")) fprintf(stderr, "[mapmenu] click %s\n", a);
 }
@@ -1806,8 +1817,8 @@ static void system_activate(const SysHit *h) {
         return;
     }
     if (!strcmp(p, "S_GAME")) { g_sys_open = 0; return; }
-    if (!strcmp(p, "S_TITLE")) { g_sys_open = 0; g_want_title = 1; return; }
-    if (!strcmp(p, "S_END")) { g_sys_open = 0; g_want_exit = 1; return; }
+    if (!strcmp(p, "S_TITLE")) { g_sys_open = 0; confirm_open(2); return; }
+    if (!strcmp(p, "S_END")) { g_sys_open = 0; confirm_open(1); return; }
     if (!strcmp(p, "S_WINDOW_STAT_DEFAULT")) {
         g_set_window_stat = 0xE0;
         g_set_win_rgb[0] = g_set_win_rgb[1] = g_set_win_rgb[2] = 255;
@@ -2983,6 +2994,70 @@ static void slot_delete_dialog_draw(Uint8 ga) {
     SDL_SetRenderDrawBlendMode(g_ren, prev_bm);
 }
 
+/* ---- system confirmation dialog (exit / back to title) ----
+   Official uses pre-rendered sys_message_base_01 ("ゲームを終了します。")
+   and sys_message_base_02 ("タイトル画面に戻ります。") plus the
+   sys_message_button sheet (2 cols YES/NO x 3 state rows).  Placement and
+   button geometry come from the [MESSAGE] config section. */
+static int confirm_layout(int *mx0, int *my0, int *bx, int *by, int *bw, int *bh, int *nx) {
+    if (mx0) *mx0 = cfg_int("MESSAGE", "MES_POS_X", 450);
+    if (my0) *my0 = cfg_int("MESSAGE", "MES_POS_Y", 267);
+    if (bx) *bx = cfg_int("MESSAGE", "MES_B_POS_X", 69);
+    if (by) *by = cfg_int("MESSAGE", "MES_B_POS_Y", 99);
+    if (bw) *bw = cfg_int("MESSAGE", "MES_B_WIDTH", 108);
+    if (bh) *bh = cfg_int("MESSAGE", "MES_B_HEIGHT", 30);
+    if (nx) *nx = cfg_int("MESSAGE", "MES_B_NEXT_X", 134);
+    return 1;
+}
+static int confirm_hit(float mx, float my) {
+    int mx0, my0, bx, by, bw, bh, nx;
+    confirm_layout(&mx0, &my0, &bx, &by, &bw, &bh, &nx);
+    if (in_rect(mx, my, mx0 + bx, my0 + by, bw, bh)) return 0;
+    if (in_rect(mx, my, mx0 + bx + nx, my0 + by, bw, bh)) return 1;
+    return -1;
+}
+static void confirm_open(int kind) {
+    if (g_confirm_kind) return;
+    g_confirm_kind = kind;
+    g_confirm_press = -1;
+    g_side_pressed = 0;
+    if (getenv("SIM_TRACE")) fprintf(stderr, "[confirm] open kind=%d\n", kind);
+}
+static void confirm_no(void) {
+    if (getenv("SIM_TRACE")) fprintf(stderr, "[confirm] NO kind=%d\n", g_confirm_kind);
+    g_confirm_kind = 0;
+    g_confirm_press = -1;
+    g_mouse_down = 0;
+}
+static void confirm_yes(void) {
+    int kind = g_confirm_kind;
+    if (getenv("SIM_TRACE")) fprintf(stderr, "[confirm] YES kind=%d\n", kind);
+    g_confirm_kind = 0;
+    g_confirm_press = -1;
+    g_mouse_down = 0;
+    if (kind == 2) g_want_title = 1;
+    else if (kind == 1) g_want_exit = 1;
+}
+static void draw_confirm_dialog(void) {
+    int mx0, my0, bx, by, bw, bh, nx;
+    confirm_layout(&mx0, &my0, &bx, &by, &bw, &bh, &nx);
+    const char *base = (g_confirm_kind == 2) ? "sys_message_base_02" : "sys_message_base_01";
+    draw_asset_in_canvas(base, 0, (float)mx0, (float)my0);
+    UiTex *sheet = ui_tex_get(g_ren, "sys_message_button", 0);
+    if (!sheet || !sheet->tex) return;
+    int hov = confirm_hit(g_mouse_x, g_mouse_y);
+    for (int i = 0; i < 2; i++) {
+        int dx = mx0 + bx + (i ? nx : 0);
+        int dy = my0 + by;
+        int st = (hov == i) ? ((g_confirm_press == i && g_mouse_down) ? 2 : 1) : 0;
+        float sx = (float)(i * bw);
+        float sy = (float)(st * bh);
+        if (sy + (float)bh > (float)sheet->h) sy = 0.0f;
+        ui_draw_crop(sheet, sx, sy, (float)bw, (float)bh,
+                     (float)dx, (float)dy, (float)bw, (float)bh);
+    }
+}
+
 static SDL_Texture *g_sl_rt;
 
 static void slot_ui_draw(void) {
@@ -3261,10 +3336,10 @@ static void side_menu_click(void) {
         g_sys_open = 1;
     } else if (strcasecmp(a, "TITLE") == 0) {
         side_menu_close_immediate();
-        g_want_title = 1;
+        confirm_open(2);
     } else if (strcasecmp(a, "EXIT") == 0) {
         side_menu_close_immediate();
-        g_want_exit = 1;
+        confirm_open(1);
     }
     if (getenv("SIM_TRACE")) fprintf(stderr, "[menu] click %s\n", a);
 }
@@ -3303,6 +3378,7 @@ static void ui_action(const char *action, Event *ev, int *have, int *sel,
 static int ext_twb_allowed(const Event *ev, int have) {
     if (!have || !ev) return 0;
     if (g_before_title) return 0;
+    if (g_confirm_kind) return 0;
     if (g_sl_open || g_sys_open || g_log_open || g_text_hidden) return 0;
     if (title_menu_state(ev, have)) return 0;
     if (vm_gallery_active()) return 0;
@@ -3321,9 +3397,9 @@ static void twb_action(const char *a, Event *ev, int *have, int *sel,
         g_sys_open = 1;
         g_sys_page = 1;
     } else if (strcasecmp(a, "TITLE") == 0) {
-        g_want_title = 1;
+        confirm_open(2);
     } else if (strcasecmp(a, "EXIT") == 0) {
-        g_want_exit = 1;
+        confirm_open(1);
     } else if (strcasecmp(a, "BGV_FLAG_CHANGE") == 0) {
         /* handled by engine audio state; nothing to do here */
     } else {
@@ -3335,7 +3411,7 @@ static void twb_action(const char *a, Event *ev, int *have, int *sel,
 
 static void on_sys_action(int kind, const char *arg) {
     if (kind == SYS_EXIT) {
-        g_want_exit = 1;
+        confirm_open(1);
     } else if (kind == SYS_OPEN_URL) {
         char msg[192];
         snprintf(msg, sizeof(msg), "URL: http://%s", arg ? arg : "");
@@ -4075,6 +4151,18 @@ int main(int argc, char **argv) {
         g_ui_ev = &ev; g_ui_have = have;
         ui_tex_frame_tick();
         if (g_inj_n) inject_pump(SDL_GetTicks());
+        {
+            static int sim_close_done = 0;
+            const char *sca = getenv("SIM_WIN_CLOSE_AT");
+            if (!sim_close_done && sca && *sca &&
+                SDL_GetTicks() >= (Uint64)strtoull(sca, NULL, 10)) {
+                sim_close_done = 1;
+                SDL_Event qe;
+                SDL_zero(qe);
+                qe.type = SDL_EVENT_QUIT;
+                SDL_PushEvent(&qe);
+            }
+        }
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                 e.type == SDL_EVENT_MOUSE_BUTTON_UP || e.type == SDL_EVENT_MOUSE_WHEEL)
@@ -4198,9 +4286,16 @@ int main(int argc, char **argv) {
             default:
                 break;
             }
-            if (e.type == SDL_EVENT_QUIT) { running = 0; continue; }
+            if (e.type == SDL_EVENT_QUIT) {
+                if (!g_confirm_kind) confirm_open(1);
+                continue;
+            }
             if (e.type == SDL_EVENT_KEY_DOWN) {
                 SDL_Keycode k = e.key.key;
+                if (g_confirm_kind) {
+                    if (k == SDLK_ESCAPE) confirm_no();
+                    continue;
+                }
                 if (g_sl_open) {
                     int cols = 2, rows = 5;
                     if (g_sl_del_dialog) {
@@ -4294,6 +4389,16 @@ int main(int argc, char **argv) {
             }
             if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
                 float mx = e.button.x, my = e.button.y;
+                if (g_confirm_kind) {
+                    if (e.button.button == SDL_BUTTON_LEFT) {
+                        int hit = confirm_hit(mx, my);
+                        if (hit == 0) { g_confirm_press = 0; confirm_yes(); }
+                        else if (hit == 1) { g_confirm_press = 1; confirm_no(); }
+                    } else if (e.button.button == SDL_BUTTON_RIGHT) {
+                        confirm_no();
+                    }
+                    continue;
+                }
                 if (g_sl_open) {
                     if (e.button.button == SDL_BUTTON_RIGHT) {
                         if (g_sl_del_dialog) { g_sl_del_dialog = 0; g_sl_del_id = 0; }
@@ -4482,6 +4587,7 @@ int main(int argc, char **argv) {
         if (g_want_exit) break;
         if (g_want_title) {
             g_want_title = 0;
+            g_confirm_kind = 0;
             g_before_title = 1;
             g_mmb_press = -1;
             g_hud_press = -1;
@@ -4520,7 +4626,7 @@ int main(int argc, char **argv) {
                                      ev.type == EV_MENU || ev.type == EV_WAIT) &&
                             !g_before_title &&
                             !g_text_hidden &&
-                            !g_log_open && !g_sl_open && !g_sys_open &&
+                            !g_log_open && !g_sl_open && !g_sys_open && !g_confirm_kind &&
                             !title_menu_state(&ev, have) && !vm_gallery_active();
             ui_groups_update(ui_active, now);
         }
@@ -4565,7 +4671,7 @@ int main(int argc, char **argv) {
                 sy_done = 1;
             }
         }
-        if (have && ev.type == EV_WAIT) {
+        if (have && ev.type == EV_WAIT && !g_confirm_kind) {
             if (want_advance || skip_mode || now >= g_wait_until) {
                 want_advance = 0;
                 have = 0;
@@ -4576,7 +4682,7 @@ int main(int argc, char **argv) {
             want_choice = -1;
             have = 0;
         }
-        if (have && ev.type == EV_CHOICE && auto_mode && now - ev_time > 700) {
+        if (have && ev.type == EV_CHOICE && auto_mode && !g_confirm_kind && now - ev_time > 700) {
             vm_choose(0);
             have = 0;
         }
@@ -4597,7 +4703,7 @@ int main(int argc, char **argv) {
                 g_um_hover = -1;
             }
         }
-        if (have && ev.type == EV_MENU && auto_mode && now - ev_time > 600) {
+        if (have && ev.type == EV_MENU && auto_mode && !g_confirm_kind && now - ev_time > 600) {
             int n = vm_menu_view_count();
             for (int i = 0; i < n; i++) {
                 if (menu_clickable(i) && vm_menu_pick(i)) {
@@ -4609,7 +4715,7 @@ int main(int argc, char **argv) {
         }
         int do_adv = 0;
         int adv_voice_cut = 0;
-        if (have && ev.type == EV_TEXT) {
+        if (have && ev.type == EV_TEXT && !g_confirm_kind) {
             if (want_advance) { skip_mode = 0; do_adv = 1; adv_voice_cut = 1; }
             else if (skip_mode) {
                 g_txt_force_full = 1;
@@ -4912,6 +5018,7 @@ int main(int argc, char **argv) {
         if (g_sys_open) draw_system_screen();
         if (g_log_open) draw_backlog();
         if (g_sl_open) slot_ui_draw();
+        if (g_confirm_kind) draw_confirm_dialog();
         if (getenv("SIM_HUD")) {
         char hud[160];
         snprintf(hud, sizeof(hud), "%s  stack=%d  [SPACE] next  [A] auto  [ESC] quit  auto=%d skip=%d",

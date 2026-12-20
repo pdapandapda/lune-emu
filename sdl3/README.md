@@ -917,3 +917,16 @@ swap 后小端）。官方样本：`N0_0100_013` = (16,15,29) 对应首指令 `h
 实测 2018 版：空存档点标题 LOAD 无反应、有 savedata.001 打开 LOAD 界面；回想播放 02_05 语音行
 底栏显示 BACKLOG AUTO SKIP VOICE SYSTEM CLEAR（有 VOICE、无 QSAVE/QLOAD），顶栏仅
 SYSTEM/TITLE/END（无 SAVE/LOAD）；正常剧情顶栏含 SAVE/LOAD，且 VOICE 仅语音行出现。
+
+## TITLE/EXIT/窗口关闭确认对话框 (v3.24)
+
+原版对退出/回标题使用预渲染系统对话框（Agrd.pac 的 `sys_message_base_01`「ゲームを終了します。」、
+`sys_message_base_02`「タイトル画面に戻ります。」与 `sys_message_button` 三态 YES/NO 按钮表），
+位置取自 `[MESSAGE]` 的 `MES_POS_X/Y`、`MES_B_POS_X/Y`、`MES_B_WIDTH/HEIGHT`、`MES_B_NEXT_X`。
+现模拟器在这些入口都先弹官方确认框（`g_confirm_kind` 1=退出 / 2=回标题，模态拦截输入）：
+- 顶栏/侧栏/系统菜单的 TITLE、EXIT 按钮；系统菜单 S_TITLE / S_END。
+- 脚本 `G40/0000`（标题 END 项）——不再直接退出，改为打开退出确认。
+- 窗口关闭请求（`SDL_EVENT_QUIT`，含 X 按钮）——改为退出确认，YES 才真正退出。
+NO / 右键 / ESC 关闭对话框并停留在当前画面；YES 才执行 `g_want_title` / `g_want_exit`。
+实测 2018 版：标题点 END 显示「ゲームを終了します。」，NO 回到标题、YES 立即退出；剧情顶栏点 TITLE
+显示「タイトル画面に戻ります。」，YES 回到标题启动序列；窗口关闭事件同样弹退出确认且 YES 退出。
