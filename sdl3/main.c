@@ -4740,7 +4740,14 @@ int main(int argc, char **argv) {
         const char *shot = getenv("SIM_SHOT");
         if (shot && now > (Uint64)atoi(getenv("SIM_SHOT_DELAY") ? getenv("SIM_SHOT_DELAY") : "2500")) {
             SDL_Surface *ss = SDL_RenderReadPixels(g_ren, NULL);
-            if (ss) { SDL_SaveBMP(ss, shot); SDL_DestroySurface(ss); }
+            if (ss) {
+                /* save 24-bit RGB: 32-bit readback BMPs depend on viewer
+                   channel-order/alpha handling and previewed tinted */
+                SDL_Surface *rgb = SDL_ConvertSurface(ss, SDL_PIXELFORMAT_RGB24);
+                SDL_SaveBMP(rgb ? rgb : ss, shot);
+                if (rgb) SDL_DestroySurface(rgb);
+                SDL_DestroySurface(ss);
+            }
             running = 0;
         }
         SDL_RenderPresent(g_ren);

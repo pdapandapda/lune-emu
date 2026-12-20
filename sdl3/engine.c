@@ -2568,17 +2568,19 @@ int vm_next(Event *ev) {
                 }
             }
             else if (in->op == 0x05) {
-                /* conditional return (exe 0x426b79): evaluate 7-byte
-                   condition; if true call 0x425b30 = pop current call
-                   frame (RET); otherwise continue to next instruction.
-                   miniscenario2/3 use it to leave early on $map condition. */
+                /* conditional return: evaluate the 7-byte condition.  The
+                   map scripts set $glo[255]=1 before CALL miniscenario2/3
+                   and those scripts guard their body with G10/0005
+                   ($glo[255] == 1): when the condition holds execution
+                   continues into G10/0008 (UseItem 996 / status 995 modal),
+                   otherwise the sub-scenario returns immediately. */
                 uint8_t raw[64];
                 uint32_t n = in->dlen < sizeof(raw) ? in->dlen : (uint32_t)sizeof(raw);
                 if (n > 0) swap_into(in->data, n, raw);
                 int c = cond_eval(raw, n);
                 if (getenv("SIM_TRACE"))
-                    fprintf(stderr, "[vm] G10/0005 cond=%d -> %s\n", c, c ? "RET" : "continue");
-                if (c) {
+                    fprintf(stderr, "[vm] G10/0005 cond=%d -> %s\n", c, c ? "continue" : "RET");
+                if (!c) {
                     if (!stack_pop()) g_finished = 1;
                 }
             }
