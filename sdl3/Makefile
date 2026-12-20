@@ -1,0 +1,18 @@
+CC = gcc
+CFLAGS = -O2 -Wall -Wextra $(shell pkg-config --cflags sdl3 vorbisfile) -I/usr/include/SDL3_ttf
+LDFLAGS = $(shell pkg-config --libs sdl3 vorbisfile) -lSDL3_ttf -lm
+SRC = main.c engine.c grpimg.c ui_assets.c cfg.c audio.c debug.c
+HDR = engine.h ui_assets.h cfg.h audio.h debug.h
+
+all: lune lune-debug
+
+lune: $(SRC) $(HDR)
+	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS)
+
+# Debug build: overlay (script trace, input signals, click positions) on by default.
+# SIM_DEBUG=0 disables it at runtime; lune can also enable it with SIM_DEBUG=1.
+lune-debug: $(SRC) $(HDR)
+	$(CC) $(CFLAGS) -g -DDEBUG_BUILD -o $@ $(SRC) $(LDFLAGS)
+
+clean:
+	rm -f lune lune-debug

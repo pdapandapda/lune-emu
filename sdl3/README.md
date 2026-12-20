@@ -1,0 +1,782 @@
+# lune SDL3 前端开发记录
+
+C 语言实现，引擎解释器在 `engine.c`，SDL3 + SDL3_ttf 界面在 `main.c`。
+
+## 编译
+
+```bash
+cd sdl3
+make
+```
+
+依赖：SDL3（pkg-config sdl3）、SDL3_ttf、gcc、iconv（glibc 自带）、Noto Sans CJK 字体。
+
+## 运行
+
+```bash
+P=/path/to/game/srp.pac
+./lune "$P"                 # 默认入口 90_00_n0
+./lune "$P" N0_0030_011     # 指定脚本入口
+```
+
+## 操作
+
+- SPACE / ENTER / 鼠标点击：推进对白
+- 上下键 / 鼠标悬停 + 点击 / 回车：选择选项
+- A 键：切换自动播放（文字 1.1 秒自动翻页，选项 0.7 秒自动选第一个）
+- ESC：退出
+
+## 环境变量
+
+- `SIM_AUTO=1`：启动即为自动模式
+- `SIM_SHOT=/tmp/out.bmp`：绘制 2.5 秒后保存一帧并退出
+- `SIM_SHOT_DELAY=10000`：修改截图延迟（毫秒）
+- `SIM_TRACE=1`：stderr 输出 VM 指令流
+- `SIM_DEBUG=1`：stderr 输出选项解析信息
+
+## 当前功能
+
+已实现：pac 读取、srp 指令解码（半字节交换 + CP932→UTF-8）、标签/跳转/调用/返回/条件跳转、选项、对白（角色名 + 语音编号）、TITLE/BGM/SE/VOICE/FX 提示条、对话框与选项渲染。
+
+尚未实现：G20/G30/G40/G50 数值与演出指令的实际执行、背景/立绘/特效图像加载（grp/tga）、音频播放。
+
+## 资产驱动 UI (v0.2)
+
+- 新增 grpimg.c / ui_assets.c：解码 Agrd.pac 中的 GRP 图像为 RGBA 纹理（RLE 规则见 REPORT.md 第八节）。
+- 对白底图使用 sys_window_base（由资产像素与 alpha 绘制，调制为深色）。
+- 选择支由脚本 G10/0x2b 指令指定的 2_Select_base / 2_Select_button 驱动，按资产头 y0=211 放置。
+- 已移除所有手写的 fill_rect/stroke_rect 选项框与文本框，仅保留字体文字与选中项变色。
+
+## 背景与立绘 (v0.3)
+
+- 已按 G20/OP=0x0000 切换背景（Bgrd.pac），G20/OP=0x00cb 显示角色立绘（Bgrd.pac / grd_2.pac）。
+- 立绘使用素体资产（如 C07a_01_0_0_0_00），表情叠加层尚未合成。
+- SIM_AUTO_MS=30 可加速自动播放用于调试。
+
+## 表情叠加层 (v0.4)
+
+- 解析 `_charafilemacro` 得到 fm_ 名对应图层表；各层按共享画布坐标 (x0, canvas_h-y1) 叠加后整体缩放落屏。
+- 对齐方案与坐标示例见 REPORT.md 第十节。
+
+## 录像校准布局 (v0.5)
+
+- 依据 Lutris 实机录像校准立绘缩放/位置、对白窗口、装饰线、底部按钮栏与点击提示动画。
+- 角色名/对白位置与字号、台词「」括号、阴影均已按录像对齐；SIM_HUD=1 可看调试信息。
+
+## 配置驱动布局 (v0.6)
+
+- 新增 cfg.c/cfg.h 解析 srp.pac 尾部 `[GAMESYSTEM]`/`[MESSAGEWINDOW]`/`[SELECT]` 等配置段。
+- 对白窗口、文字、角色名、点击动画、底栏按钮（遍历 TWB_* 条目）和选项列表坐标/字号均改由配置读取，无硬编码坐标表。
+
+## 音频 (v1.0)
+
+- 新增 `audio.c/audio.h`：导入 `mus.pac`（自定义 'D' 头 + s16le PCM 44.1k 立体声，支持循环起点）、
+  `se.pac`/`sse.pac`/`vic.pac`/`vic_2.pac`（Ogg Vorbis，libvorbisfile 解码）。
+- 引擎 G30 声音指令通过 `vm_set_sound_cb` 回调驱动播放：BGM/SE/语音/停止/音量；
+  对白事件 `voice` 自动播放对应语音。
+- 混音输出经 SDL3 音频流（44.1kHz s16 立体声），`audio_pump()` 每帧补队列。
+- 调试：`SIM_TRACE=1` 打印 [audio]；`SIM_AUDIO_DUMP=/tmp/mix.pcm` 转储混音；`SIM_AUDIO_STAT=1` 退出统计。
+
+## 配置驱动的 QSAVE/QLOAD/SKIP (v1.1)
+
+- `[MESSAGEWINDOW] TWB_*`（group=2）自动成为可点击底栏按钮，动作按后缀 `QSAVE/QLOAD/SKIP/AUTO/SYSTEM/VOICE` 分派。
+- QSAVE/QLOAD 使用引擎约定槽位 999：`<game>/save/savedata.999` + `savedata999.bmp`（首次覆盖外来存档备份 `.orig`）；
+  快照由 `vm_serialize/vm_deserialize` 保存脚本 ip/调用栈/背景/立绘/事件/BGM 位置，读档恢复音频并清背景缓存。
+- SKIP 快速推进 EV_TEXT，遇到选择支/菜单/END 停止，支持 `[SYSTEM] SYS_DEF_V_SKIP` 语音停止设置；AUTO 延时取 `SYS_DEF_AUTOSPEED`。
+- 调试变量：`SIM_TRACE`、`SIM_SAVE_DIR`、`SIM_QSAVE_AT`、`SIM_QLOAD_AT`、`SIM_SKIP_AT`、`SIM_HUD`。
+
+## OP / ED 演出播放 (v1.2)
+
+- 支持 `G50/0x28`/`0x29` 定时等待（`EV_WAIT`，可点击或 SKIP 跳过，`SIM_NOWAIT=1` 关闭）。
+- `G20/0x0000` 支持 `bl`/`wh` 纯色层与按 mode 的交叉淡入/淡出；`G20/0x0008` 支持特效图像层（高图垂直平移、普通图淡入）。
+- 开场：attention → logo → brand_call → title1 动画 → title2 菜单；结局：staffroll 的 staff00..staff15 + BGM20 幻灯片与淡出。
+- 本作无 `mov.pac` 影片资源；若后续提供影片包，需要另接视频解码输出到背景层。
+
+
+## 变量 / Backlog / SYSTEM菜单 / CG帧切换 (v1.3)
+
+- 脚本变量 7 组 bank（`$tmp/$glo/$map/$sta/$sys/$hsc/$cgv`），由 exe 反汇编确认语义：
+  `G50/0x01` 算术赋值、`G50/0x02` 条件赋值、`G10/0x04` 条件跳转（== != > < >= <=）、
+  `G50/0x00` 清变量、`G50/0x03` 初始化 CG/H 标记；快照 v3 保存全部变量。
+- `G20/0x0002` 即时切换背景/CG 帧。
+- `G40/0x0000` 退出游戏、`G40/0x0017` 打开主页 URL、`G40/0x0014/0x0015` 打开存读档界面（回调已接）。
+- Backlog：`L` 或底栏 log 打开，内容来自对白历史；按 `[BACKLOG]` 配置分页显示，滚轮/↑↓翻页，ESC/右键关闭；
+  `clear`(TWB_CLOSE) 可隐藏/恢复对白框。
+- SYSTEM 菜单：所有按钮/页签/滑块按 `SYSTEM_PARTS_*` 坐标可点击；设置项默认取 `SYS_DEF_*`，
+  改动持久化到 `<save_dir>/system.cfg`。调试：`SIM_SYS`、`SIM_SYS_CLICK`、`SIM_SYS_CLICK_AT`、`SIM_BACKLOG_AT`。
+
+
+## 存档槽界面与 FILEMACRO 分层CG (v1.4)
+
+- 解析 `_filemacro`（`fm_*` → Cgrd/Dgrd/grd_2 分层资源），背景/事件CG `G20/0x0000/0x0002` 支持多层按画布坐标叠加。
+- 存档格式 v4 增加时间戳与对白摘要；`savedata%03d.bmp` 为缩略图。
+- `G40/0x0015` 打开 LOAD、`G40/0x0014` 打开 SAVE；界面完全读 `[SAVE]`/`[LOAD]` 布局：
+  10页×10槽（000..099）+ オートセーブ(998) + データ削除 + return；显示缩略图/摘要/时间。
+- 键鼠：点击槽位读/存，方向键+Enter，PageUp/PageDown/滚轮翻页，Delete 删除，ESC/右键关闭。
+- 调试：`SIM_SL_OPEN=1|2`、`SIM_SL_OPEN_AT`、`SIM_SL_CLICK=x,y`、`SIM_SL_CLICK_AT`。
+
+## 调试版（后台日志）与 G20/0x006e 动画层 (v1.5)
+
+- `make` 同时生成 `lune` 与 `lune-debug`；两版功能/画面完全一致。
+  debug 版默认向 stderr 输出后台日志（无前台 overlay）：
+  `[vm ]` 脚本指令追踪、`[in ]` 输入信号、`[clk]` 点击坐标、`[ev ]` 事件。
+  `SIM_DEBUG=1/0` 开关日志（release 也可开启）、`SIM_DEBUG_LOG=path` 写日志文件。
+- `SIM_INPUT="move:x,y@ms;click:x,y@ms;key:SPACE@ms;wheel:0,-1@ms;...@ms"` 通过 SDL_PushEvent 注入输入。
+- `G20/0x006e`：13×i16 + 资源名，创建/更新命名动画层（位置/缩放随时间补间），支持 `fm_*` 角色立绘与
+  Agrd UI 资源（Item/Status 界面）；`G20/0x0000` 清空全部、`G20/0x00cb` 清空 `fm_*`、`G20/0x00c8` 清空静态立绘列表；
+  动画层随存档尾部保存（旧 v4 存档兼容）。
+
+## 立绘布局与清除修正 (v1.6)
+
+- G20/0x00cb：水平槽位来自引擎表（单角色 640；双角色 340/940；三角色 640/340/940），
+  脚本 `name/vy/sx/sy` 的 `vy` 为垂直偏移，画布中心 y = vy + ch/2；支持 `-` 空槽占位。
+- G20/0x0000 切换背景时清空静态立绘列表（0x00c8 同样仅清静态列表），0x0002 保留；
+  0x6e 动画层不随 0x00c8/0x00cb 清除；0x6e `fm_*` 改用同一画布中心公式。
+
+## 窗口样式 / 悬停菜单与底栏升起 / 存档界面渐变 (v2.0)
+
+- G00/0x50 切换消息窗口图形样式 1/2（`sys_window_base/button/menu_a/menu_b/click_wait` 后缀 01/02），
+  随快照保存；`SIM_WIN_STYLE=1|2` 可强制测试。
+- `[MESSAGEWINDOW]` TWB group1 = 右侧竖排菜单（126x720 画布，x=1154；系统 SAVE/LOAD/SYSTEM/TITLE/END）；
+  group2 = 底部工具栏（1280x78，y=642，花纹 + 按钮）。鼠标悬停触发（exe 0x422b70）：
+  侧栏进入即显示、离开 200ms 淡出；底栏进入时整体 200ms 从下方滑上来（含 MENU 徽标），离开即隐藏；
+  悬停项使用按钮图集第二行高亮。
+- 存档槽界面打开 350ms 淡入、关闭 500ms 淡出，离屏渲染目标整体 alpha 合成；缩略图在界面绘制前抓取。
+
+## 脚本菜单（Map 选择/Item 菜单）与 3 态按钮高亮 (v2.1)
+
+- 反汇编确认 G10 操作码：`0x28` 重置 `$map[100]=1`（菜单项可见性/可用表），`0x29 MENU_ON`
+  定义 base/button 资源，`0x2b MENU_DEF` 定义菜单类型/数量/base/sheet，`0x32` 标题点击矩形，
+  `0x33` 文本按钮项（8×u16 + 目标标签），`0x34` 图像按钮项（目标 x,y / 源 x,y,w,h + 悬停/点击 SE + 目标标签）与 `$gloNNN` 数值文本。
+- 菜单定义块结束后 VM 在首条非定义指令前暂停并返回 `EV_MENU`；点击/回车选中后在当前脚本内跳转到
+  该项给出的标签（`<script>,<label>` 调用同时支持逗号后的 label）。
+- `G10/0x28` 的 `$map[i]=0` 控制对应项隐藏；`G50/0xcb/0xcd` 开关 UseItem/status 小部件；
+  MAP 选择画面的 `BG0100_b/c/g` + `map_button` 缩略图按 `0x34` 的 src/dst 矩形直接绘制
+  （与实机录像/截图逐像素一致），`se_0003/se_0004` 播放悬停/点击音效。
+- 通用 3 态资源规则：交互资源纵向排列 normal / hover / pressed 三份（源 y += 0, h, 2h）。
+  选项框 `sys_select`（928×67×3）位置按 `[SELECT]`：整块以 `SELECT_POSY` 垂直居中，
+  步进 `SELECT_HEIGHT+SELECT_NEXT_Y`，行状态 0/1/2；选择改为鼠标按下显示 pressed、抬起在同项上触发。
+- 标题菜单：`MENU_ON` 的 button 资源（`title3_on`）按 `0x32` 点击矩形裁剪覆盖实现悬停高亮。
+- 工具栏 `TWB_*`、右侧竖菜单、SYSTEM 设置按钮（`SYSTEM_PARTS_*` 源 y + h/2h）、
+  存读档槽界面（槽框/页码/自动/删除/返回）均按同一 3 态规则绘制悬停/按下态。
+- `SIM_INPUT` 注入容量提升到 160 事件（原 32 截断）。
+
+## 内存管理 / 缓存回收 (v2.2)
+
+- 纹理缓存 `ui_assets.c`：最多 256 项，按 `w*h*4` 计量的字节预算（默认 96MB，可用 `SIM_TEX_MB` 调整）
+  LRU 回收；每帧 `ui_tex_frame_tick()` 标记本帧引用过的纹理（背景/转场前背景/UI 面板）不会被当帧回收；
+  缓存满不再直接返回 NULL，而是淘汰最久未用项后复用槽位（修复 256 项后资源加载失败的问题）；
+  淘汰/加载后 `malloc_trim(0)` 把解码缓冲还给系统。
+- 文本纹理缓存：`draw_text*` 不再每帧 `TTF_RenderText_Blended`+建/删纹理，改为按
+  (字体, 颜色, 字符串) 缓存渲染结果（512 桶哈希 + LRU，上限 768 项 / 16MB）。
+- 换行布局缓存：`draw_wrapped` 缓存按 (文本, 最大宽度) 切好的行，避免每帧对每个字符前缀重复
+  `TTF_GetStringSize`（原为 O(n^2) 排版开销）；上限 32 组。
+- 音效/语音 PCM 缓存：`audio.c` 解码后的 s16 PCM 按名字缓存（96 项 / 32MB，LRU；
+  正在播放的通道持有引用不会被淘汰），不再每次播放都重新解码 Ogg 并 malloc/free。
+- 修复 `grpimg.c` `ui_load` 的真实泄漏：4 个通道平面缓冲 `chs[4]` 解码后未释放（valgrind 报 definitely lost），
+  现已在生成 RGBA 后释放；valgrind 确认 0 definite / 0 indirect lost。
+- 退出时释放文本、换行、纹理缓存；`SIM_TRACE` 会打印 `[tex] evict ...`。
+
+## 立绘槽位清除 / 音效延迟修正 (v2.3)
+
+- **G20/0x006e 改为槽位覆盖语义**：exe 0x429aad 把载荷字段 `P[1]` 当作图层槽位（0..9，对应 exe 10 槽图层表 id 5..14），
+  每次 0x6e 直接覆盖该槽位而不是按名字追加；此前按资源名累积保存导致同一场景旧动画层永不消失、立绘不断叠加。
+  读档时按原 `nparts`（P[1]）重新落位，旧存档兼容。
+- **清除时机**：反汇编确认 `G20/0x00c8`（0x429d59）与 `G20/0x00cb`（0x42a099）入口都调用 `0x41a990` 清空 10 个图层槽
+  （含 0x6e 槽位）；模拟器现在在这两个操作码执行时调用 `anim_clear()`，修复 N0_0100_014 中 [230] 的シスター残影
+  与 [245] 新立绘叠加成两个立绘的问题（[250] 截图现与 Lutris 实机一致：仅单个立绘居中）。
+- **音频队列延迟**：`audio_pump` 的预混队列从 0.5s 缩短为 45ms（块 256 帧），消除点击/SE/语音被提前混好的
+  0.5s 旧 BGM 堵在后面造成的音画不同步（此前地图缩略图点击音 `se_0004` 要等到进入下一场景才听到）。
+- `SIM_INPUT` 注入上限提升到 512 事件、缓冲 16KB，便于长脚本回放验证。
+
+## 脚本选项菜单 (G10/0x33 文本按钮) 渲染与 MENU_DEF 字段修正 (v2.4)
+
+- 修复 G10/0x33 `cmd=0x10` 选项项完全不绘制导致“到了选择支点击没反应”（EV_MENU 已出现但屏幕无按钮）的问题：
+  - 按 `MENU_DEF` 的 base 资源（如 `2_Select_base`）绘制菜单底板（仅当菜单含文本按钮且 base 非 `0000`/非当前背景时）；
+  - 按 `MENU_DEF` 的 button 图集（如 `2_Select_button`）以载荷 8×u16 的
+    `dst(x,y), src(sx,sy), w,h, ...` 裁剪绘制选项按钮；
+  - 源坐标是图集**画布坐标**，裁剪时需减去资产的 `place_x/place_top` 偏移（`2_Select_button` 为 9px），
+    由此三态 `src_y + state*h` 正好对齐 normal / hover / pressed 三个图像（如 受け入れる 悬停出现六芒星）；
+  - 悬停/按下态沿用通用 3 态规则，与命中矩形一致。
+- 修正 `G10/0x2b MENU_DEF` 字段解析：载荷为 `bg,base,button` 三个逗号字段（首字段可空），
+  原实现只取前两个导致 `capdata200,Item_frame,Item_ico` 之类菜单取错 base/button；
+  现在 base 取第 2 字段、button 取第 3 字段。
+- 验证：`N1_0030_012` 选择支现在显示 2_Select_base 装饰板 + 「抵抗する」/「受け入れる」按钮，
+  悬停/点击命中正常（点击 受け入れる 执行 `ser_003` 并回到选择支循环，点击 抵抗する 进入 `90_MAP00`）；
+  `90_MAP01_01` 地图菜单与修改前逐像素一致。
+
+## G20/0x0001 闪回 CG 背景与选项界面工具栏 (v2.5)
+
+- **G20/0x0001（GFX01）**：exe 0x4283f0 读取 `[u16 mode][u8 style][name]`（名偏移 +3），清空角色/图层后设置背景；
+  style=1 为怀旧/闪回滤镜。原实现未处理该操作码，N0_0040_011/012/013 等报完话题后背景停留在上一幕的 `bl` 黑屏。
+  现已按 0x0001 设 `fm_xxx` 背景（经 `_filemacro` 分层绘制），并在 `g_bg_mode` bit8 记录滤镜标记（随快照保存），
+  `ui_tex_get(..., tint=2)` 按与原版 Lutris 截图拟合的公式做暖褐单色化：
+  `gray=(r+g+b)/3; R=0.955g+43.3; G=0.9785g+31.1; B=g`（clamp）。
+- **选项时底部工具栏/侧边菜单**：`ui_groups_update` 的 active 条件原先仅 `EV_TEXT`，选择支/脚本菜单（EV_CHOICE/EV_MENU）
+  时底栏与侧栏无法呼出；现把 EV_CHOICE、EV_MENU 纳入 active，并抽出 `draw_bottom_toolbar()` 在选项/菜单画面同样绘制，
+  鼠标下移到底部条或右边缘仍可呼出并点击（Q.save/Q.load/log/system 等）。
+- 验证：N0_0040_012[4] 后背景显示 fm_005_0003 的暖褐单色 CG（与用户 Lutris 截图一致），不再黑屏；
+  N1_0030_012 选择支上悬停底部/右侧可滑出工具栏与竖排菜单（截图确认），地图选择画面回归像素一致。
+
+## 读档后无法点击继续修复 (v2.6)
+
+- **根因**：
+  1. 标题界面选择 LOAD 时，`start` 脚本 MENU 分支在 `G40/0x0015` 打开读档界面后继续执行 `GOTO TITLE2`，
+     重新进入标题菜单定义；`G10/0x32` 的 `parse_title_item` 发现标签已存在于 `g_ti` 就直接 `return`，
+     没有向当前菜单 `g_mitems` 添加项（`MENU_ON` 已 `menu_begin()` 清空），于是出现 `EV_MENU nopts=0` 且
+     `g_menu_pending=1` 残留。
+  2. `vm_deserialize` 只恢复脚本/变量/角色/选项标签，未重置脚本菜单状态。读档后 `g_menu_pending` 仍为 1，
+     下一次 `vm_next` 立刻停在菜单等待分支返回空 `EV_MENU`（0 项），点击命中不到任何项，`want_menu` 永远为 -1，
+     表现为“读档后无法点击继续”（任何从标题 LOAD 的存档都会触发；普通对话存档也中招）。
+  3. 存档发生在 `EV_MENU`（地图/道具等脚本菜单）时，菜单项（坐标/源矩形/悬停点击音/标签）未随存档保存，
+     读档后同样空菜单。
+- **修复**：
+  - `engine.c`：`parse_title_item` 无论 `g_ti` 是否已有标签，都在当前菜单中登记/更新 `kind=2` 项。
+  - `engine.c`：`vm_deserialize` 提交状态时调用 `vm_menu_clear()` 并清零 `g_glow_cb/cd`，不再继承读档前的菜单残留。
+  - 新增存档尾部菜单块（`MKMU` magic）：序列化 `g_menu_pending/waiting/next_slot/glow` 与全部 `MItem`（类型、目标/源矩形、
+    special/slot/has_slot、label/hover_se/click_se/text）；`vm_menu_serialize/deserialize` 挂在 anim 块之后。
+    旧存档无此块时，EV_MENU 存档用 `vm_menu_restore_fallback()` 从 `g_ip` 前连续的 `G10/0x29/0x2b/0x32/0x33/0x34`
+    定义指令重新解析菜单。
+- **验证**：
+  - 标题→LOAD→槽 0→点击对白：`EV_MENU start nopts=5` 正常，读档后点击依次推进 `N0_1004_010` 对白。
+  - `N1_0030_012` 选择支处 QSAVE→QLOAD：菜单恢复 2 项，点击「受け入れる」执行 `ser_003` 并回到选择支循环；
+    旧格式 EV_MENU 存档（无菜单块）也能由 fallback 重建 3 项并点击生效。
+  - `N0_0040_010` EV_CHOICE 存档读档点击选项：正常进入对应分支 `N0_0040_012`。
+
+## config 分辨率切换 / 全屏与通用窗口缩放 (v2.7)
+
+- **配置来源（全部读取游戏配置，无硬编码分辨率）**：`[GAMESYSTEM]`
+  - `DEF_WINDOW_WIDTH/HEIGHT`（逻辑画布 1280x720，与原版一致）；
+  - `DEF_WINDOW_N_STAT00..`（4:3 スクエアモニタ用：800x600 / 1024x768 / 1280x960）；
+  - `DEF_WINDOW_W_STAT00..`（16:9 ワイド用：960x540 / 1024x576 / 1280x720）；
+  - `DEF_WINDOW_N_DEF_STAT` / `DEF_WINDOW_W_DEF_STAT` 作为列表缺失时的回退；
+  - `WINDOW_MODE=<group>,<index>`（exe 0x458dcd 写入 `[5a6baf]/[5a6bb0]`，group 0=4:3 / 1=16:9，
+    index 为对应列表项；本作默认 `1,0` = 960x540 宽屏窗口，与 readme 初回启动一致）；
+  - `WINDOW_WIDE_MODE`（为 0 时不选宽屏组）。
+- **SYSTEM 第一页的三个部件（按 `SYSTEM_PARTS_*` 定义通用绘制/命中）**：
+  - `S_SCREEN`：2 项 `ウィンドウ / フルスクリーン` → 设置窗口/全屏并立即应用到 SDL 窗口；
+  - `S_NS_MODE`：3 项 4:3 分辨率（`DEF_WINDOW_N_STAT*`）；
+  - `S_WS_MODE`：3 项 16:9 分辨率（`DEF_WINDOW_W_STAT*`）；
+  - 与原版 exe `0x41e19a`（S_SCREEN 写 `[5a6bae]` 调 `0x456720`）及 `0x457400`
+    （分辨率只在窗口模式生效、更新 `[5a6baf]` 组 / `[5a6bb0]` idx）行为一致：全屏下点击分辨率按钮会被忽略并提示。
+- **显示实现**：保持 1280x720 逻辑画布，SDL3 `SDL_SetRenderLogicalPresentation(..., LETTERBOX)`
+  按窗口/全屏实际尺寸等比缩放（4:3 分辨率下上下留黑边）；`display_apply()` 在启动读取设置后
+  （`SDL_SetWindowFullscreen` / `SDL_SetWindowSize` + 居中）以及每次点击时应用。
+- **鼠标坐标**：窗口缩放/letterbox 后，SDL 窗口像素坐标经 `SDL_RenderCoordinatesFromWindow()`
+  转回 1280x720 逻辑坐标再参与所有 UI 命中；`SIM_INPUT` 注入反向用 `SDL_RenderCoordinatesToWindow()`，
+  因此在任意分辨率/全屏下点击逻辑坐标都能命中。
+- **持久化**：`<save_dir>/system.cfg` 新增 `SCREEN_FULL=0|1`、`SCREEN_GROUP=0|1`，原有 `NS_MODE` / `WS_MODE`
+  分别保存两个列表的选择索引；下次启动 `display_apply()` 直接恢复。
+- **调试**：`SIM_TRACE=1` 输出 `[display] N modes=... | W modes=...` 及
+  `[display] mode=window|fullscreen group=normal|wide idx=.. res=WxH ... window=WxH output=WxH`。
+- **验证**：默认启动 960x540；点击 1024x576 / 800x600 / 1280x960 / 1280x720 后窗口与截图像素尺寸同步变化
+  （4:3 输出内容区 800x450 / 1280x720 等比，无裁剪）；全屏切换后恢复窗口仍回到所选分辨率；
+  system.cfg 写入正确并在新进程恢复；960x540 下对白点击推进、系统菜单点击、存读档槽界面均正常。
+
+## 高优先级缺失 opcode 实现 (v2.8)
+
+- **离屏主帧缓冲重构**：主循环改为把整帧画到 1280x720 `g_frame_tex`，最后缩放呈现到窗口；
+  由此任意时刻（`vm_next` 执行 G20/0x385 时）都能直接读回**上一帧**做 `capdata` 抓帧，读档槽缩略图、
+  SIM_SHOT、震屏偏移呈现均保持原有分辨率/缩放行为。
+- **G20/0x1FE**（EFX 覆盖层，1319 次）：`[tag u8][资产名]`；tag=5 显示、tag=0/`-` 清除。
+  主循环在场景/立绘之上按资产元数据位置绘制（`Ecs_Navi_001..005` 等，实测 3 号计数图标显示在左上角）。
+- **G20/0x1F4 / 0x1F5 / 0x1F7**（TIME HUD）：`0x1f4` 选图（`time_1_x_y`），`0x1f5` 首字节非 0 显示
+  （`01 2d` 中 `-` 表示保持当前图）、0 隐藏；`0x1f7` 复位隐藏。按资产元数据贴到 (0,0)，
+  实测 `90_MAP07` 显示「午前 Morning 行動回数」横幅与 5 个行动点。
+- **G20/0x1FF / 0x200**（GLOW）：`0x1ff` `[mode u8][$var]`，仅 mode==1 时显示并从 `$tmp/$glo/$map/...`
+  读取 0..100 的值；`0x200` 重新读取变量并刷新。当前以 TIME HUD 图层的金色加色发光叠加表现
+  （强度随变量 0→100 从 8% 到 50%），不使用写死坐标；`vm_var_name_get("$glo040")` 通用解析变量名。
+- **G20/0x190 / 0x191**（全屏闪光）：载荷 `[r,g,b,pad][d0 u16][d1 u16][d2 u16]`，按 淡入/保持/淡出
+  毫秒包络叠全屏颜色层（如 `ff ff ff 00 0a 00 32 00 64 00` 白色、`ff 00 00 ...` 红色）；实测白色闪光帧正常。
+- **G20/0x19A**（震屏）：载荷 `[mode u8][strength u8]`，主循环呈现时对整帧施加衰减 sin/cos 位移
+  （强度 2 时约 16px、340ms）；实测 `N0_0030_030` 生效。
+- **G20/0x0385**（抓帧）：`[slot u16]` 通过 `vm_set_capture_cb` 从 `g_frame_tex` 读回 1280x720 面，
+  注册为 `capdata%03d` 背景纹理；`bg_available` / 背景切换 / `draw_bg_named` 支持该名称，
+  并在 `MENU_DEF` 第一字段（如 `capdata200,Item_frame,Item_ico`）作为菜单底板绘制。
+- **G10/0x0037**：读取 u16 存入 `g_item_cap_slot`（exe `[ebp+0x79c822]`，道具菜单路径使用），
+  并提供 `vm_item_cap_slot()`；已配合抓帧/菜单背景路径。
+- **G50/0x0037**：识别为空载荷帧同步/刷新标记（98 次，位于 0xcb 换立绘后、UI 调用前），不再落入未处理分支。
+- **存档兼容**：`vm_serialize` 尾部追加可选 `MKGX` 块保存/恢复 EFX/TIME/GLOW/item 捕获槽；
+  旧存档无该块时自动清空新状态、正常读取。实测在 TIME HUD 地图画面 QSAVE→QLOAD 后截图与存档前逐像素一致（md5 相同）。
+- 验证回归：960x540 默认窗口下对白、地图选择（90_MAP01_01）、SYSTEM 页、存读档槽界面、Ecs_Navi 计数图标、
+  TIME HUD、白色闪光帧、震屏帧、capdata200 抓帧与背景绘制均正常。
+
+## G10/0x33 道具图标网格 / 0x34 图片部件 (v2.9)
+
+- **按 16-bit key 解析 G10/0x33、0x34 载荷**（此前只用首字节，导致 `0x1010`、`0x2010`、`0x3010` 误判）：
+  - `0x33/0x0010`：文本按钮 8×u16 + 标签（原有）；
+  - `0x33/0x1010`：槽位锚点 `[槽位号 u16][x][y][...]`（`TakeItem00`/`UseItem00` 中 5 个锚点
+    对应 Item_frame 顶部 5 个圆孔，x=523/615/707/799/891，y=137），不参与绘制，`$map[0..4]` 控制；
+  - `0x33/0x0021`：道具图标定义 8×u16（源矩形 `sx,sy,w,h` → `Item_ico` 的 90×90 三态图标格）
+    + 5 逗号字段 `卡片资源,悬停SE,卡片资源2,点击SE,目标标签`；图标按出现顺序循环分配到锚点
+    （第 1..5 个副本 → 槽 1..5），菜单槽号从 5 起，正好对应脚本 `$map[5..54]` 的可见性表；
+  - `0x34/0x2010`：图片部件 6×u16（目标 x,y、源 x,y、w,h），从 `MENU_DEF` 的 button 图集裁剪绘制
+    （道具菜单的 ITEM / 侵食度徽章与底部道具说明卡，以及 2_Select 菜单上的两个小图块）；
+  - `0x34/0x3010`：右键/未命中回退标签（`S_MAP`、`return999`、`RIGHT_CRLICK999` 等），保存但不绘制；
+  - `0x34/0x2020`（图片按钮）、`0x34/0x2030`（变量数值文本）保持原解析。
+- **图标三态渲染**：悬停/按下使用 `Item_ico` 纵向三行（源 y + 0/h/2h：普通暗色 / 悬停高亮 /
+  按下高亮描边）；命中矩形即锚点 90×90；悬停/点击音效取图标项字符串中的 SE，点击跳转第 5 字段标签。
+- **修复抓帧透明度**：`G20/0x0385` 从离屏帧读回的像素 alpha 可能为 0，导致 `capdata` 作为菜单背景
+  绘制时完全透明（实时 CHARA/卡片穿透菜单底板）。抓帧时强制 alpha=255，`Item_frame` 的半透明黑底
+  （alpha 77）与圆孔正确叠在抓取的场景上。
+- 新增调试环境变量 `SIM_VARS="glo:110=5,glo:111=1,..."` 可在启动时预置变量（用于直接进入
+  满背包道具菜单测试：`glo[110]` 数量、`glo[111..115]` 背包槽物品 ID、`glo[116]` 新道具 ID）。
+- 验证：`TakeItem00` 满背包→交换菜单 5 个圆孔显示背包 5 件道具图标（源 90px 列对应物品类型）、
+  ITEM/侵食度徽章与说明卡（按 `glo[116]` 分支正确取 `Item_ico` 卡片格）、悬停高亮/按下描边、
+  点击图标跳转到对应道具确认标签（`rupobitan_01` 等）；`UseItem00` 同样显示 5 个背包图标并可点击
+  进入「アイテムを使用しますか？」；`N1_0030_012` 选择支与 `90_MAP01_01` 地图菜单回归正常。
+
+## 实机对照（Lutris GE-Proton11-14 抓屏）与存读档槽修正 (v3.0)
+
+- 新增 `../ref_lutris/`：用用户 Lutris 的 `test` 条目（GE-Proton11-14-aarch64 + `/home/pda/.protonfix`）实机运行
+  `冥刻学園受胎偏.exe`，通过 `spectacle -b -n -a -o` 抓取的 1280x720（1920x1080 下采样）参考画面：
+  免责声明、标题、LOAD 第 1/2 页、オートセーブ页、データ削除确认框、实机三选项、右侧菜单、底部工具栏、
+  SYSTEM 第 1 页；`compare_load_page1.png` 为修正前后对照。
+- 实机抓屏复现方法：`lutris -b test` 生成 `/tmp/test.sh`（去掉 mangohud），追加
+  `PROTONPATH=~/.local/share/Steam/compatibilitytools.d/GE-Proton11-14-aarch64` 与 `UMU_RUNTIME_UPDATE=0`
+  （否则 umu-run 会选 11-19 并因 arm64 runtime 版本表报 KeyError），后台运行；输入用 `xdotool`，
+  截图用 `spectacle -b -n -a -o out.png`（KWin Wayland 完整抓取 DXVK 输出）。
+- 依据实机修正存读档槽界面：
+  - 槽位编号：第 1..10 页分别为 001..010、011..020 … 091..100（原先误为 000..099）；
+    `オートセーブ` 页显示 10 个自动存档槽 101..110（原先仅单个 998）；
+  - 槽内文字改为实机三行布局并用 Noto Serif CJK：`No.%03d`（16px，dy+10）、
+    日期 `YYYY/MM/DD HH:MM` 或空槽占位 `----/--/-- --:--`（20px，dy+27）、
+    摘要最多两行 20px 行距（20px，dy+48），日期/摘要相对 `B_TEXT_POS` 右缩进 11px，摘要裁剪在槽框内；
+  - 文字在普通/悬停/按下状态均保持白色（原先选中时变深色，与实机不符）；
+  - `B_NEW_POS` 徽章：读取 `sys_load_button` 图集 (764,270,44,12) 画在最新存档槽 `dx+152,dy+11`；
+  - 去掉实机不存在的底部操作提示行；槽位高亮只跟随鼠标悬停/按下，不再常亮第一个槽位。
+- 对照确认已一致：免责声明/标题（均值差 ~2）、三选项界面（~5，字体差异）、SYSTEM 第 1 页、侧栏与底栏布局。
+- 尚未复刻：データ削除二次确认对话框（"データを削除します。" YES/NO）——目前点 データ削除 仍直接删当前光标槽。
+
+## データ削除确认框 (v3.1)
+
+- 按实机抓图 `ref_lutris/real_load_delete_confirm.png` 复刻「データを削除します。」确认框：
+  - 外框 `x=453..826, y=270..429`（1px #d8d8d8）；面板为垂直半透明渐变（alpha≈200/255，
+    底色从顶部 0 线性升至底部约 89），透出下层存档列表；
+  - 消息文字「データを削除します。」Noto Serif CJK 22px 白色，墨迹实测 `x=542..741, y=307..326`
+    （实机 `x=541..742, y=306..327`）；
+  - YES 框 `521..624 x 368..393`、NO 框 `655..758 x 368..393`（104×26，1px 边框，内填充额外
+    半透明黑），标签 Noto Serif CJK 26px 白字、字距 YES 6.5 / NO 4.5，墨迹与实机逐像素对齐
+    （`compare_delete_dialog.png`）；
+  - 悬停/按下：按钮内填充变亮、边框变白（实机未抓到悬停态，按风格保持一致）。
+- 交互流程按实机验证结果：
+  - 点击 `データ削除` 进入/退出删除模式（armed 时按钮保持高亮态）；
+  - 删除模式下点击有存档的槽位才弹出确认框（空槽提示无存档）；点 NO 只关闭确认框、
+    保持删除模式（与实机先前观察一致）；点 YES 删除该槽 `savedata.%03d` + 缩略图并刷新列表；
+    确认框打开时屏蔽下层按钮/槽位悬停高亮与其他点击；
+  - ESC/右键：确认框打开时取消确认，删除模式下退出删除模式，否则关闭存读档界面；
+  - 键盘 DEL/Backspace 也先弹确认框（针对光标槽）。
+- 验证：模拟器删除流程（NO 取消→再选槽→YES 删除 No.003）后 `savedata.003` 及 bmp 被移除、
+  列表显示 NO DATA；弹框区域与实机对照图 `ref_lutris/compare_delete_dialog.png` 一致。
+- 另：本轮实机还抓到了道具/背包界面 `ref_lutris/real_item_screen.png`（G10/0x33 图标网格），
+  可作为 v2.9 的实机参考。
+
+
+## 标题画面顶部 [MAPMENU] 弹出菜单 (v3.2)
+
+- 逆向确认标题画面鼠标移到顶部弹出的菜单来自 `[MAPMENU]` 配置 + 标题专用显示逻辑（G40/0x28/0x29/0x2a/0x2b 在 start/staffroll/end 里只维护相关状态标志）：
+  - 资产：`sys_mode_menu_base`（1280x48，纯黑 alpha=179 的半透明顶栏）、
+    `sys_mode_menu_button`（577x165，日文按钮三态行 セーブ/ロード/システム/タイトル画面/ゲーム終了/回想終了，
+    源 y=66 起每态 +33，0 暗色常态 / 1 高亮悬停 / 2 按下）；
+  - 配置：`MMB_WIDTH/MMB_HEIGHT` 与 `MMB_<ACTION>=enable,x,y,srcx,srcy,w,h`；
+    实机抓图 `ref_lutris/compare_title_topbar.png` 验证标题页只显示 SYSTEM(x=543)/TITLE(x=649)/EXIT(x=793)，y=8；
+- 实现（`main.c`）：
+  - 仅在标题菜单状态（`vm_cur_script()=="start"` 且 EV_MENU、无 SYSTEM/存读档/Backlog 等浮层）且鼠标 y<48 时显示；
+    离开顶部即隐藏；按 `sys_mode_menu_button` 三态绘制，悬停/按下高亮与按下弹起触发；
+  - 点击系统：打开 SYSTEM 设置（第 1 页 一般設定）；点击タイトル画面：`g_want_title=1` 重入标题流程；
+    点击ゲーム終了：`g_want_exit=1` 退出；
+  - 顶栏区域消费鼠标点击，不影响标题菜单项；`SIM_INPUT` 可注入 `move:640,20` 验证。
+- 验证：模拟器标题画面顶栏与用户实机截图对照一致（`ref_lutris/emu_title_topbar.png` / `compare_title_topbar.png`）；
+  悬停 システム 高亮为三态亮字；点击システム打开 SYSTEM 第 1 页且顶栏消失；点击ゲーム終了日志
+  `[mapmenu] click EXIT` 并退出；点击タイトル画面 `[mapmenu] click TITLE` 重入标题流程（attention/logo/start_title）。
+
+## 标题界面清理 / 地图 HUD：体力槽 + use items / 侵食度 (v3.3)
+
+- **标题画面无底栏/右侧菜单**：实机标题只有顶部 [MAPMENU] 弹出栏；`title_menu_state()`（EV_MENU + 当前脚本 `start`）
+  用于从 `ui_active` 排除标题画面（侧栏立即收起、底栏不弹），并跳过 EV_MENU 的 `draw_bottom_toolbar()`。
+  回归：标题页鼠标移到右缘/底部截图与基准逐像素一致；顶部菜单仍正常弹出。
+- **G20/0x1ff / 0x200 实为精力ゲージ（体力槽）**（此前误实现为 TIME 图加色发光）：
+  - 0x1ff mode=1 启用并读取变量（如 `$glo040`，0..100），mode=0/0x0f 关闭；0x200 刷新数值；
+  - 资源取 `map_button`：框 `(200,0,323,46)` 画在 `(253,54)`；粉色填充条 `(200,46,261,14)`
+    按 `round(261*val/100)` 裁剪画在 `(302,78)`（对齐实机抓图 `ref_lutris/real_map_hud_gauge.jpg`）；
+  - 旁白文字显示期间（EV_TEXT 且文本可见）隐藏体力槽与 use items/侵食度 图标（对齐实机
+    `real_map_narration.jpg`：只有冥刻 logo/行動回数/hex）；非文本状态（如 EV_WAIT）全部显示
+    （对齐实机 idle 图：`compare_map_hud_states.png`）。
+- **use items / 侵食度 常驻 HUD 按钮**：
+  - `G50/0xca/0xcc` 解析 8×u16 存入几何（x,y,w,h = 628,20,100,100 / 784,20,100,100）；
+    `G50/0xcb/0xcd` 开关按钮；之前 0xca/0xcc 被忽略；
+  - `draw_vm_overlays` 在非文本状态用 `map_button` 的 100×100 格绘制（源 x=0/100，状态行 y=100 常态 /
+    y=200 悬停；亮黄色描边与实机一致）；`draw_script_menu` 不再重复绘制 kind1 special 1/2；
+  - `G50/0x12c` 实为鼠标指针传送（u16 x,y）：新增 `vm_take_cursor_warp()`，主循环更新 `g_mouse_x/y`
+    并 `SDL_WarpMouseInWindow`；验证 `N1_0031_011` 旁白后脚本把光标移到 use items 中心 (678,70)，
+    悬停态/体力槽显示与实机 idle 图一致。
+- `Time00` 的 `time_6_5_0` 等选择依赖剧情变量（`$glo[5]=1`、`$glo[50]=5`、`$glo[30]=0` 等），
+  非渲染 bug；用 `SIM_VARS` 可复现实机 HUD。
+- 验证：`SIM_VARS="glo:5=1,glo:50=5,glo:30=0,glo:40=50,glo:111=4"` 跑 `N1_0031_011`：
+  EV_TEXT 帧仅 logo+6 红药丸+灰 hex（无槽/图标），EV_WAIT 帧显示体力槽(50%)+use items(悬停)+侵食度，
+  与实机两张图对照一致（`ref_lutris/compare_map_hud_states.png`）；标题顶部菜单回归 diff=0。
+
+## 泛用性验证：另一款同引擎作品《巨乳エルフ母娘催眠》(v3.4)
+
+用 `/mnt/E/PC/ルネ/巨乳エルフ母娘催眠/`（2018 版，GPT3.5 汉化 SRP.pac）做跨作品测试，发现
+4 处与具体作品/版本相关的硬编码并改为通用实现：
+
+1. **pac 索引名称宽度**：旧作 `namelen=16`（条目 28 字节），新作 `namelen=17`（条目 29 字节）。
+   `engine.c` 原先写死 16/28，改为按头部 `namelen` 动态计算（`audio.c`/`grpimg.c` 本来已动态）。
+2. **资源文件名大小写**：新作目录里是 `AGRD.PAC`/`MUS.PAC` 等大写，Linux 区分大小写导致全部资源
+   pac 加载失败（`mus=0`、纯色底）。`grpimg.c` 和 `audio.c` 增加大小写不敏感路径回退（目录扫描）。
+3. **文本编码**：旧作脚本为 CP932；新作汉化 SRP 的翻译文本是 GBK（未翻译的菜单串仍是 CP932，
+   同一脚本内混用）。`engine.c` 的 `decode_utf8()` 改为：先按 CP932 严格解码，若出现非法序列或
+   半角片假名占比 >20% 则改用 GBK 解码（`iconv GBK`，回退 GB18030），逐 token 自动判定。
+   实测汉化包 7483/15962 个文本 token CP932 解码出错、GBK 0 错。
+4. **GRP 图像新压缩格式 `0xa2`**（2018 版新增，旧版是 `0x01` 的 RLE）：
+   - 32 字节头不变（canvas/rect/4 通道大小）；各通道块为
+     `u32 sym_count, u32 block_len, u32 freq[256]` + Huffman 位流（LSB-first，频数建树）；
+   - Huffman 输出再带 `u32 plane_size, u32 buf_len, u32 escape` 12 字节头 + 转义字节 LZSS
+     （`esc, esc` 字面转义；`esc, dist, len` 回溯拷贝，`dist > esc` 时 `dist--`）；
+   - `grpimg.c` 按头部第 2 字节分派：`0xa2` 走 `grp_decode_a2()`，其余保持旧 RLE。
+   - 全流程 Python/C 双实现验证：logo/attention/title2 三通道解压后均为 921600 字节且输入恰好耗尽。
+
+验证（新游戏，只读原目录；存档写到 `/tmp/erufu_save/`）：
+- 标题画面：新格式背景+中文 logo 正常渲染，菜单 START/LOAD/EXTRA/QUIT/HOMEPAGE 正常响应；
+- 开局 `90_01_opening → 00_01`：背景 CG、立绘/图层、BGM、SE、语音、GBK 中文对白与角色名正常；
+- 选择支（`00_07` token28）：选项框与中文选项正常；SYSTEM 设置页、LOAD 存读档界面、标题顶部
+  `[MAPMENU]` 栏均正常；
+- 旧作《冥刻学園受胎偏》标题回归 diff=0（逐像素一致）。
+
+参考截图：`ref_lutris/erufu/emu_{title,dialogue,choice,load,system,title_topbar}.png`。
+已知未覆盖：新作自带的旧引擎原生存档（43KB `savedata.xxx`）与本模拟器 MKSV 格式不互通（读取会显示
+unsupported save）；其它尚未遇到的 `0xa2` 以外新 GRP 方法/OP 分支待后续按需补。
+
+## UseItem / status HUD 按钮与道具使用确认流程 (v3.5)
+
+- **脚本问题结论（教程写死光标）**：`N1_0031_011`（TITLE「アイテム使用チュートリアル」）确实由脚本显式把鼠标
+  光标传到 use items 按钮上——`[025] G50/0x12c a6 02 46 00` → (678,70) = use items HUD 矩形 (628,20,100,100)
+  的中心；用完道具/跳出循环后 `[030] G50/0x12c 80 02 68 01` → (640,360) 屏幕中心。全 SRP 只有该脚本使用 0x12c。
+  教程循环不停检查 `$glo[40]`（精力槽）是否 ==100，未满则在 90_MAP00（常驻 HUD）后 WAIT 1000ms 重复提示。
+  点击 HUD 图标本身的动作由引擎固定实现：旧 exe 字符串 `miniscenario2`/`miniscenario3`
+  (@0x4d7324/0x4d7314) 被 HUD 按钮回调直接作为脚本名调用（对应地图菜单里 label `UseItem`/`status`
+  的 `CALL miniscenario2`/`CALL miniscenario3`）。
+- **HUD 点击**（`main.c`/`engine.c`）：新增 `vm_call_script()`（等价 G10 CALL：压栈+切脚本），
+  `hud_button_hit()` 在非文本/非菜单遮挡时命中 `G50/0xca..0xcd` 注册的两个 100×100 按钮，
+  按下/抬起同按钮时分别调用 `miniscenario2`（UseItem）/`miniscenario3`（status），并消费点击不推进对白。
+- **菜单内 kind1 special 按钮可见性修正**：此前被 `g_glow_cb/cd` 与 `$map[slot]` 双重误隐藏，
+  导致地图菜单（`90_MAP01_01` 等）不显示 use items / 侵食度 按钮；special 按钮不受 `$map[slot]` 控制，
+  也不受常驻 HUD 标志控制（地图菜单先清 cb/cd=0，再把同一按钮定义为 0x34/0x2020 菜单项）。
+  `draw_script_menu` 用 `map_button` 100×100 格（x=0/100、row1 常态/row2 悬停）绘制它们，
+  `draw_vm_overlays` 在菜单已含 special 项时不再重复画常驻图标。
+- **道具确认画面（NARR + CHOICE 合并显示）**：`UseItem00` 的确认段是 `G00/0x00 NARR "アイテムを使用しますか？"`
+  紧跟 `G10/0x14 CHOICE はい/いいえ`；实机两者同时显示。`vm_next` 新增 `next_is_choice()`：
+  文本指令后若（跨过 LABEL）紧跟 CHOICE，则不单独等待点击，直接继续执行到 CHOICE，Event 保留
+  speaker/text/voice；`main.c` 在 EV_CHOICE 有文本时同样绘制对白窗口/文字 + 选项框，并写入 backlog/播语音。
+- **G10/0x37 菜单抓帧时机**：`G10/0x37` 只登记槽号；在玩家点选菜单项、`vm_menu_pick` 跳转之前才
+  `on_vm_capture(slot)`（`UseItem00` 点道具时抓 `capdata001` 作为详情卡背景，`TakeItem00` 同理），
+  不再出现点道具后道具栏背景消失的问题。
+- 验证：
+  - `90_MAP01_01`（带 `SIM_VARS` 道具）：use items/侵食度 图标可见（visible=4），点 use items →
+    `miniscenario2` → `UseItem00` 道具栏叠在地图/`capdata100` 上；点道具 → 确认框背景为抓帧后的
+    道具栏画面，详情卡/「アイテムを使用しますか？」/はい・いいえ 同屏；
+  - `N1_0031_011` 教程完整链路：5 句旁白 → 自动传送光标到 (678,70) → 直接点 HUD use items 图标
+    （`[call] host -> miniscenario2`）→ 道具栏 → 点第 1 个（`エリ先生の精力剤`，+50%）→ 确认 はい →
+    `UseItem03` 把 `$glo[40]` 50→100 → 返回教程循环检测 ==100 → 传送光标回 (640,360) → 结束；
+    确认画面与用户实机抓图对照 `ref_lutris/compare_item_use_confirm.png`，最终 HUD 满槽正常；
+  - 旧作标题回归 diff=0；`UseItem00` 的「いいえ」返回道具栏逻辑按脚本跳转 map_item_use 正常。
+
+## 杂项 opcode + OMAKE 画廊临时实现 (v3.6)
+
+- **G00/0x14 MSG_FLAG**（start.txt 新游戏时）：不再落入文本解码产生空事件，按 exe 0x426547 清消息/历史元数据；
+  **G00/0x51 TEXT_OP51**（Status00 尾部）：按 exe 0x4268ad 消费为空操作。
+- **G50/0x04 已读登记**：`[on u8][name]`（如 `view_N0_0110_01`），维护双 flag 表（`[seen] name=1/0`），
+  对应 exe 0x42dfa0/42dfd0/42e000/42e030，为画廊解锁提供状态（`vm_seen_get`）。
+- **G50/0x12d 随机光标传送**：8 字节 `x,y,w,h`，随机 `(x+rand()%w, y+rand()%h)` 设置光标
+  （exe 0x42c593 SetCursorPos 逻辑）；用于拒绝选项循环 `N1_0030_012`/`90_MAP06`。
+- **G50/0x1e 随机值**：`rand() % n` 存内部值（`vm_rnd_val`，title/effect 调用）。
+- **G10/0x07**（清零画廊输入字段）记录；**G10/0x5e 轮盘**：按 exe 0x427ec5 清立绘并读 `_roulette_select`
+  入口名，视觉转盘待实机参考；当前先掷出 `$glo[0]=rand()%100` 让 `90_ROULETTE` 的奖励分支正常走通。
+- **G40/0x3c / 0x46 / 0x3e OMAKE 画廊临时实现**：
+  - `0x3c` 解析 4 个逗号分隔素材名（nodata,incomplete,page,page_on），清立绘、清条目；
+  - `0x46` 解析 `type u16 + x1,y1,x2,y2 u16 + 名字串`：type1 导航按钮、type10 缩略图（fm_* 层名）、type2 菜单标记；
+  - 每次循环末尾 `G10 GOTO` 让出 16ms 一帧（原引擎在 G40/0x3c 内部按帧阻塞/输入）；
+  - `main.c` `draw_gallery()` 先绘制 `page_on` 整页素材（缺素材时回退底色），`vm_gallery_click()` 命中 type1 时
+    写待跳转标签，下一次 `G10/0x01 GOTO` 优先跳转；`G10/0x28/0x29`（回 EXTRA 菜单）清除画廊状态；
+  - 验证（旧作）：标题 → OMAKE → CG GALLERY 不再死循环刷指令，显示 `cgmode01_on`（page:1/4）；
+    点 NEXT(801,638) → `CGMODE02` → 显示 `cgmode02_on`（page:2/4）；点 RETURN(640,638) → `MENU`
+    → 回到 EXTRA MENU 且画廊层关闭。截图 `ref_lutris/emu_gallery_page1.png` / `emu_gallery_page2.png`。
+  - **待实机参考再精修**：缩略图未解锁/半解锁的显示（并非直接显示 page_on 全彩？nodata/incomplete 贴放位置）、
+    type10 点击后的全屏 CG 查看器、悬停/按下高亮、完成率数字（% 位置画面留空）、MUSIC/MEMORY/CHARACTER 页。
+- 其余未完成记录：`G40/0x18`（通关引き継ぎ存档选择）、`G10/0x05/0x08`（内部 savedata.995~997 存取）、
+  `G20/0x0008` FX 动画参数完整渲染、`G20/0x0066` dummy_button、轮盘视觉。
+
+## 道具确认流程修正 / 道具详情卡悬停显示 (v3.7)
+
+按用户 Lutris 教学录屏（2026-12-21_00-52-54.mp4）逐帧核对后修正：
+
+- **点击道具后先文字、再选项**（撤销 v3.5 的 NARR+CHOICE 合并直出）：
+  - 实机时序：click 道具 (t=20.77) → 底部显示「アイテムを使用しますか？」且无选项框 → 悬停/等待
+    (2.8s) → 用户点击推进 (t≈23.55) → はい/いいえ 选项框弹出，提示文字仍保留在下方；点选 はい 后进入
+    道具效果；
+  - `engine.c`：移除 `next_is_choice()` 跳过；NARR/SAY 照常返回 `EV_TEXT` 等待点击；记录最近一次文本
+    (`g_text_carry/g_carry_*`)，若下一条可执行指令（可跨 LABEL）就是 `G10/0x14 CHOICE`，把该提示文本/
+    说话人带入 `EV_CHOICE`（voice 清空，backlog 去重不重复）；执行其他指令时清除 carry；存读档重置；
+  - `main.c`：`EV_CHOICE` 已有文本时继续绘制对白文字（现为推进后的提示文本）+ 选项框；旁白无说话人时
+    不再绘制 `sys_window_base` 深色窗带（实机旁白/提示只有阴影文字，窗口带仅 SAY 有），但保留右下角
+    `CW_*` 点击等待动画（`draw_click_wait_anim()` 抽出，旁白与提示/选择态都绘制；实机录像中待机时
+    右下角点阵持续转动）。
+- **道具详情卡仅悬停显示**（用户澄清：不是自动反复闪烁，也不是旋转点阵，是鼠标放上去才出现）：
+  - `draw_script_menu()` kind6 图标菜单：计算悬停中的有道具格子 `hov_item`；仅当 `hov_item>=0` 时取该
+    道具的卡面资源（`G10/0x33 0x0021` 字段 0，如 `Item_04_1_0` = 643×127「エリ先生の精力剤」）绘制；
+    位置按实机抓图逐像素对齐：水平居中 `(1280-643)/2 = 318`，`y = 308`；
+  - 默认选中格（第一个可见道具槽）图标保持 hover 态（粉紫描边），悬停其他道具时高亮移到该道具；
+    鼠标移开卡片即消失（对照 `ref_lutris/emu_item_card_hover_idle.png`、实机录屏 14.2-20.7s）。
+- **确认教程循环行为**（`N1_0031_011` tokens 22-28）：推进旁白后脚本 `CALL 90_MAP00 → G50/0x12c 光标传送
+  use items → WAIT 1000ms → GOTO LABEL01`，若 1 秒内未点 use items，循环自动再次显示同一旁白（“不点
+  use item 就自动播放文字”）；`EV_TEXT` 期间 HUD 点击被屏蔽，第一次点击只推进文字，进入 `EV_WAIT` 的
+  1 秒窗口后才能点 use items（“必须再点击才能去点 use item”）。日志验证：2301ms 推进 → EV_WAIT 1000ms →
+  3304ms 重复 EV_TEXT。
+- 验证：
+  - `N1_0031_011` 注入：点道具 3900ms 后，4400ms 截图为「文字+道具栏+详情卡，无选项框」
+    (`emu_item_prompt_text_only.png`)；4700ms 点击后 5300ms 截图为「文字+はい/いいえ+等待点阵+详情卡」
+    (`emu_item_choice_after_click.png`)；点 はい → 精力槽恢复；点 いいえ → 返回道具栏
+    (`emu_item_choice_no_back.png`)；
+  - 卡片悬停/空闲对照 `emu_item_card_hover_idle.png`；
+  - 旧作标题画面回归 diff=0；`N0_0040_010` 自动跑仍到达 CHOICE。
+
+## CG 回想画廊：达成率 / incomplete / NO DATA / 悬停彩色 (v3.8)
+
+按用户录屏（2026-12-21_01-20-34.mp4）与 2016 exe 逆向（0x440220 / 0x43f9c0 / 0x42e0e0 / 0x42dfa0）
+复刻 CG GALLERY 的真实完成度逻辑与渲染：
+
+- **已见标记表（配置驱动，去掉原先临时 g_seen 单表）**：
+  - `cfg.c` 现在也保存无 `=` 的 key-only 行；`[HCG]` 1431 个 CG 变体名（`fm_XXX_YYYY`）载入表 A，
+    `[HSC]` 86 个回想场景名（`N0_...`/`view_N0_...`）载入表 B；
+  - 显示 CG：`G20/0x0000/0001/0002 BG` 解析到 `fm_*` 时自动置表 A 对应标记（exe 0x41a326→0x42dfa0）；
+  - `G50/0x04 [on][name]`：先查表 A 命中则置/清 A，否则查表 B 置/清 B（exe 0x42be85 逻辑）；
+  - `G50/0x03 [on]`：置/清 **两张表全部标记**（exe 0x42e130/0x42e160，EXTRA MENU 的
+    `MEMORY COMPLETE 100%にする / 0%にする` 按钮）；原先误写为清 `$hsc/$cgv` 变量；
+  - MKSV 存档尾部新增可选 `MKCG` 块（1431+86 个 0/1 标志），读旧档无此块不报错。
+- **达成率**（exe 0x42e0e0）：`floor(已见 CG 变体数 / [HCG] 总数 1431 * 100)`；用 `sys_number`
+  数字图集（0-9 各 20x26）按 `[VIEW] VIEW_CG_PERCENT=1,1031,86`（数字起点 x=1031,y=86，格式 `%3d`
+  右对齐，前导空格占位）绘制；`達成率` 与 `%` 已烘焙在页底图中。
+- **格子状态**（exe 0x440220）：脚本 `G40/0x3c` 给出 `nodata,incomplete,cgmodeXX,cgmodeXX_on`；
+  `G40/0x46` type10 格的 names 列表总数 = 分母，其中已见数 = 分子：
+  - `seen==0` → 整格画 `nodata` 资源（不透明灰纹 NO DATA 卡）；
+  - `0<seen<total` → 灰阶底图 + `incomplete` 半透明暗纹叠层（alpha≈90/255）；
+  - `seen==total` → 仅底图灰阶缩略图；
+  - 左上角 `"%2d/%2d"`（例 `30/50`、` 1/ 1`）用 Noto Serif 12px 白色，位置 格左上+(10,10)
+    （`[VIEW] VIEW_GRAPHIC_COUNT=1,10,10,12,0xffffff` 的 xoff/yoff/字号/颜色）。
+- **悬停/翻页高亮**：
+  - 鼠标悬停 `seen>0` 的格子（完整或 INCOMPLETE）→ 从 `cgmodeXX_on` 裁出同格彩色缩略图覆盖，
+    INCOMPLETE 的叠层与计数仍保留；`seen==0` 的 NO DATA 格悬停不变；
+  - 鼠标悬停 type1 导航按钮（PREVIOUS/RETURN/NEXT 的 `G40/0x46` 矩形）→ 从 `cgmodeXX_on` 裁出
+    同矩形高亮（白字/白箭头）；
+  - `cgmodeXX` 整页底图（含标题、達成率/% 标签、导航灰字、page:X/4）全屏绘制。
+- 验证：
+  - 模拟器 page 4/4 零进度（`SIM_CG_FIRST=0`）与实机 page 4 抓帧逐像素对照（除达成率数字 0 vs 30
+    外）均值差 ≈4.4（与视频压缩基线相当），见 `ref_lutris/compare_gallery_page4.png`；
+  - `SIM_CG_FIRST=430` → 显示 30%；470 → 32%；1431 → 100%（`%3d` 三位数字对齐）；1431 全部
+    格子无叠层、分子=分母；`G50/0x03` 经 EXTRA MENU 100% 按钮路径触发 `[seen] all flags=1`；
+  - 悬停 INCOMPLETE 格显示彩色图 + INCOMPLETE + 计数；悬停 NO DATA 保持 NO DATA；悬停完整格彩色
+    （`ref_lutris/emu_gallery_page2_incomplete_hover.png`、`compare_gallery_page2.png`）；
+  - 自动标记：运行 N0_0010_010 显示 `fm_001_0001` 后存档 `MKCG` 中首项变 1；100% 存档再 QLOAD
+    后进入画廊仍为 100%（MKCG 持久化正常）；
+  - 旧作标题/道具确认流程回归通过。
+- 备注：页面格子分母与实机录屏逐格核对一致（如 page1 `1/1,2/2,7/7,...,50/50,32/32,47/47,26/26,
+  21/21,34/34,35/35,22/22,12/12`；page2 `17,11,8,33,39 / 9,51,11,6,12 / 36,31,14,13,11 / 6,27,52,24,8`）。
+  尚未做：点击已解锁缩略图后的全屏 CG 查看器、MEMORY/HSC 回想页渲染（表 B 已就绪）。
+
+## 地图存档 / 右键返回 / 精力槽补间动画 / 侵蚀度模态 (v3.9)
+
+按用户实机反馈（Lutris 录屏 `2026-12-21_01-06-17.mp4` 逐帧测量）修正四处交互：
+
+- **地图画面下可存档**：右侧边栏 / 底部工具栏的激活条件（`ui_active`）原先只含
+  `EV_TEXT/EV_CHOICE/EV_MENU`，地图 HUD 的 `EV_WAIT` 状态无法弹出 → 移到右缘无 SAVE、
+  移到底部无 Q.save。现加入 `EV_WAIT`（仍排除标题、浮窗、画廊、模态状态）；底部工具栏
+  `draw_bottom_toolbar` 与栏内按钮点击也接受 `EV_WAIT`。验证：`N1_0031_011` EV_WAIT 地图
+  移鼠标到右缘弹出 SAVE/LOAD/SYSTEM/TITLE/END，点 SAVE 打开第 1 页槽位；移到底部弹出
+  `Q.save/Q.load/system/log/...`。
+- **道具栏右键返回**：`G10/0x34 0x3010` 回退标签（`g_menu_miss`，UseItem00 列表为 `return999`、
+  确认流程为 `RIGHT_CRLICK999`、TakeItem00 为 `690`/`irekae`）之前只保存未使用。新增
+  `vm_menu_back()`：右键命中 `EV_MENU` 时跳回退标签并清菜单；同时 `EV_MENU` 的按下/抬起
+  现在仅左键触发，右键不再被当成点选菜单项。验证：教程打开道具栏后右键 → `[menu] back ->
+  return999` → 回到地图 HUD。
+- **精力槽 2 秒补间动画**（G20/0x200）：实机测量 50→100 在 ~2.0s 内线性增长（逐 0.25s 采样
+  fill 57.5%→69.7%→82.2%→95.0%→100%），100→75、75→50 同样以 ~2s 过渡；exe 0x457c30 在
+  refresh 时 `0x4172b0(0x7d0)` 启动 2000ms tween。engine.c 新增 `g_glow_disp/from/t0/dur/anim`，
+  `vm_glow_value_f()` 输出插值；`G20/0x0200` 目标变化时从当前显示值启动 2000ms 线性补间；
+  `G20/0x1ff mode=1` 重新初始化时若补间正朝同一目标运行则不打断（对齐 90_MAP06 扣 25 后
+  立即重绘地图仍平滑），否则快照到当前值。main.c 填充宽度改用 float。验证：教程使用精力剤
+  截图 6.3/6.8/7.3/7.8/8.3s → 57.5/69.7/82.2/95.0/99.9%。
+  （教程后地图移动 90_MAP06 每次 -25：100→75→50 现在也平滑过渡，不再突然显示半槽。）
+- **侵蚀度（status）界面模态**：`miniscenario3` 末尾 `G10/0x08 arg=3`（内部存档 savedata.995）
+  处原先直接继续结束，父脚本 90_MAP06 的 `GOTO MAP06 → BG bl` 立刻清掉 0x6e 剪影造成
+  “点开自动关闭”。新增 `EV_STATUS` 事件：引擎在 arg=3 处返回模态事件，main 中右键（或 ESC）
+  才关闭；关闭走 `vm_status_close()`（清 `Sishokudo*` 动画层并弹出 miniscenario3 调用帧），
+  HUD 点击路径在关闭后恢复点击前的 EV_WAIT 剩余等待时间。模态期间隐藏全部 HUD（含 TIME
+  叠层 logo/行动回数/道具圆圈），只显示场景 + 剪影。验证：`90_MAP06` 点 status → 3s 后仍为
+  剪影界面（无 HUD），右键 → 回到带角色缩略图的地图选择菜单；`N1_0031_011` EV_WAIT 点
+  status → 剪影保持，右键 → 剪影消失回到地图（1s 计时结束后按原循环重新提示旁白）。
+- 关于教程循环（N1_0031_011）：`EV_TEXT` 期间 HUD 隐藏（实机 `real_map_narration.jpg`），
+  点击推进后 `90_MAP00` 显示 HUD + `G50/0x12c` 把光标送到 use items，随后 `WAIT 1000` →
+  `GOTO LABEL01` 重发同一旁白——确为原脚本的循环提示逻辑，非模拟器引入；不点按钮时旁白
+  每秒重发、点击文字后再点 HUD 图标才打开道具栏与实机录像一致。
+
+## TWB 按钮组泛化：2018 版顶栏悬停菜单 + 常驻底栏 (v3.10)
+
+问题：新作《巨乳エルフ母娘催眠》2018 版 [MESSAGEWINDOW] 的布局与 2016 旧作不同，原实现把
+`TEXT_BUTTON_TYPE_01` 固定当右侧竖栏、`TEXT_BUTTON_TYPE_02` 固定当底部悬停工具栏，导致
+顶栏菜单被当成右侧栏锚到屏幕底部弹出、TWB group 0 常驻工具栏被忽略。
+
+- 配置差异（srp.pac 尾部 token 化配置）：
+  - 旧作：`TEXT_BUTTON_TYPE_01=3`（TWM_01 126x720 → 右侧竖栏，TWB group1），
+    `TEXT_BUTTON_TYPE_02=4`（TWM_02 1280x78 → 底部悬停滑出栏，TWB group2）。
+  - 新作：`TEXT_BUTTON_TYPE_01=2`（TWM_01 1280x48 → 顶部悬停栏，TWB group1：
+    SAVE/LOAD/SYSTEM2/TITLE/EXIT/SCENE_BACK，坐标 y=8，图集 `sys_window_button0<style>` 源行
+    sy=66/99/132 三态），`TEXT_BUTTON_TYPE_02=0`（TWB group0 常驻工具栏：QSAVE/QLOAD/BACKLOG/
+    AUTO/SKIP/VOICE/BGV_FLAG_CHANGE/SYSTEM/CLOSE，坐标相对消息窗画布 (MW_DRAW_POS_X,MW_DRAW_POS_Y)，
+    实机落点 y=691；底框 `sys_window_frame` 以 place 元数据落在 (584,690) 696x22）。
+- main.c：新增 `load_top_buttons()`（type2 顶栏，悬停 y<TWM_HEIGHT_01 显示，背景 `sys_window_menu_a`
+  1280x48，按钮三态裁剪）、`load_persistent_buttons()`（type0 常驻栏，背景 `sys_window_frame`，
+  压在 MW 画布上）、`draw_top_hover_menu()` / `draw_persistent_toolbar()`、`ptb_hit/top_hover_hit`、
+  `ext_twb_allowed()`（排除标题/浮窗/画廊/EV_STATUS/EV_END）、`twb_action()`（SAVE/LOAD/SYSTEM/
+  TITLE/EXIT/QSAVE/QLOAD/BACKLOG/AUTO/SKIP/VOICE 等）。CLOSE 与 SCENE_BACK 在 2018 实机该状态
+  不显示（对照抓图底栏无 CLEAR），暂不绘制；旧作 type3/type4 逻辑保持不变，group2 无按钮时禁用
+  旧悬停栏。
+- 验证（只读运行新作）：`[menu] top hover menu h=48 buttons=5` / `persistent toolbar buttons=8`；
+  `90_01_opening` 开场对话顶部悬停显示 セーブ/ロード/システム/タイトル画面/ゲーム終了，底栏显示
+  Q-SAVE Q-LOAD BACKLOG AUTO SKIP VOICE [BGV图标] BGV SYSTEM 与银色边线黑条，位置与用户实机截图
+  一致；点顶栏「セーブ」打开存档界面（`[twb] action=SAVE`），点底栏 AUTO 触发 `[ui] action=AUTO`；
+  旧作 90_MAP06 右侧竖栏 SAVE/LOAD/SYSTEM/TITLE/END 回归正常。
+
+## 官方旧作存档格式对齐（42,631 字节）(v3.11)
+
+- 逆向 exe `0x4527f0`（写）/ `0x452e80`（读）的 16 段 fwrite：旧作官方槽存档固定 42,631 字节：
+  `0x0000` 头（SYSTEMTIME 16B + CP932 摘要@0x10 + `$glo[256]`@0x190 + `$map[100]`@0x290）、
+  `0x02f4` 当前脚本帧（name[128]+ip/prev/x）、`0x0380` u32=1、`0x0384` 20 个调用栈帧（140B/帧）、
+  `0x0e74` 场景块（BG 名@+0，10 个角色层记录@+0x1806 每 0x4ce）、`0x5686` 15×0x80 角色槽、
+  `0x5e06` 6×0xd4 音频通道、`0x62fe/0x724e/...` 引擎默认表（`time_*` 等）。
+- `main.c` 现在**默认写出官方格式**：内嵌 `official_tmpl.inc`（由干净官方存档清空动态块得到的
+  静态引擎表模板），运行时写入 SYSTEMTIME、UTF-8→CP932 摘要、`$glo/$map`、当前脚本 PC/调用栈、
+  BG 名、BGM 名；缩略图改为 24-bit BMP（27,702 字节，与官方 `savedataNNN.bmp` 一致）。
+- 读档与槽位列表识别官方存档：大小为 42,631 且非 MKSV → `vm_official_restore()` 恢复变量、
+  当前脚本（`ip=f1`，即最后执行的 token，使 `vm_next()` 重新发出当前对白/选择支）、调用栈、BG、BGM；
+  `peek_slot()` 解析 SYSTEMTIME 与 CP932 摘要供 LOAD 界面显示。旧 MKSV v5 存档仍可读取。
+- 验证：官方 `savedata.009` 载入后显示 `N0_0100_013` 旁白与 BG0400_g，`savedata.101` 载入后
+  直接显示 90_MAP08 的「リオの後を追いかける/玲奈を慰める」选择支（6 层栈恢复）；LOAD 列表正确
+  显示官方槽的日期与摘要；本模拟器 QSAVE 输出 42,631 字节 + 27,702 字节缩略图，十五条帧并可由
+  新进程 QLOAD 回读（script=start ip=17 bg=attention）。
+- СК: 尚未解码场景块角色层记录/15×0x80 角色槽/音频参数/默认表动态字段；写出的存档这些块使用模板默认，
+  本模拟器的动画层未写入；官方 exe 完整还原角色立绘/特效/SE 仍需继续逆向。
+
+## 教程等待期间连点不再跳过 2s 精力槽补间
+
+- `EV_WAIT` 原先鼠标左键/空格会置 `want_advance=1` 立即跳过；使用道具后 `WAIT 2000ms`
+  被连点跳过时，`N1_0031_012` 会在精力槽补间刚开始（50%）就进入，造成“补满后仍显示一半”。
+  现在点击/键盘不再推进 `EV_WAIT`（skip 模式仍可跳），2000ms 等待必然让 50→100 补间跑完。
+
+## 官方存档帧/栈结构继续逆向 (v3.12)
+
+- `0x4527f0` 写出的 `0x02f4` 记录 = VM 对象 `+0x7a060f` 当前帧（`+0x0c` 起 0x8c 字节）：
+  `char script[128]; int pc; int prev_pc; int extra;`。主循环 `0x425f74` 在执行前把
+  `[VM+0x8c]`(pc) 复制到 `[VM+0x90]`(prev_pc)，所以静态存档常看到当前 90_MAP08 为 `(250,249,1009)`。
+- `0x0380` 的 u32 来自 `VM+0xb90`，是 20 帧数组 `VM+0xa0`（文件 `0x0384`）的**有效深度**：
+  `0x42d360` 压栈（depth>=20 失败，复制当前帧到 `stack[depth]` 后 depth++），`0x42d3b0` 取
+  `stack[depth-1]`，`0x42d3f0` 弹栈；`0x4275fa` 会把 depth 清 0。官方档 depth 都是 1 时，
+  `0x0384` 后面多个非空帧只是之前更深调用留下的陈旧内存，不可当活动栈恢复。
+- 已修 `engine.c`：官方读档只恢复 `0..depth-1`（savedata.101 从错误的 6 帧变为 1 帧，选择支仍正常）；
+  写档把 `g_sp` 写入 `0x0380` 且只写有效帧。
+- 尚未完全解码：帧第 3 字段 `extra`（唯一写入点 `0x42bf04`，低 16 位来源待查）；栈帧里
+  `(15,61,0)` 的第二字段 61 与调用点 14 不符的原因；以及 `0x0e74` 场景块、角色槽、音频参数、默认表字段。
+
+## 官方旧作 exe 实测：能读取本模拟器写出的存档 (v3.13)
+
+之前“点击 LOAD 后窗口 unmapped / swapchain error”是流程问题，不是存档格式问题：在启动弹窗
+「ディスプレイ設定を行いますか？」里点了「はい」（或进入 Monitor Setting）会重置显示/渲染设置，
+导致 DXVK swapchain 失败。遇到两个确认弹窗（ディスプレイ設定／次回起動時にも表示しますか）都选
+**いいえ**，即可正常进入标题并 LOAD。
+
+实测（`/tmp/offtest`：官方 `冥刻学園受胎偏.exe` + 原 PAC 符号链接 + GE-Proton + `.protonfix`）：
+- `savedata.001`（模拟器读官方 001.orig 后 QSAVE 写出；cur `N0_0100_010` (128,127,26)、depth=1、
+  BG0400_g、双角色层、BGM06、32 字节 CP932 摘要、27,702 字节 24-bit 缩略图）：官方 LOAD 列表正常
+  识别槽 No.001（日期 2026/12/21 4:27 + 摘要 + 缩略图），读取后正确显示教室背景、两名角色与旁白
+  「やはり２人とも妖しい微笑を浮かべ…」，点击可继续到下一句。
+- 教程存档（直接由模拟器 N1_0031_011 场景写出；BG0100_g、HUD 满精力槽/道具/侵蚀度/行动次数）：
+  官方 exe 正常读取并显示地图+完整 HUD+旁白，点击推进到道具菜单（绿色药瓶），官方随后自己写出
+  `savedata.996` + `capdata100.cap`；模拟器回读该 `savedata.996` 也能显示同一段旁白。
+- 用最新代码（`extra` 已填事件 ID）重新 QSAVE 的存档再次实测官方 exe 读取成功。
+
+帧第 3 字段 `extra` 语义已确认：**脚本事件 ID** = 脚本首指令 `G50/0x14` 的 u16 载荷（字节 nibble
+swap 后小端）。官方样本：`N0_0100_013` = (16,15,29) 对应首指令 `hex=1d 00`；`N0_0100_010` =
+(128,127,26) 对应 `hex=1a 00`；`90_MAP08` = (250,249,1009) 对应 `hex=f1 03`。`engine.c` 的
+`official_script_evid()` 已按此写入当前帧与每个有效栈帧（实测 `N0_0100_010` 现在写出 extra=26，
+与官方一致）；旧版 extra=0 的存档官方 exe 也能读，说明该字段不阻塞加载。
+
+仍未完全解出的仅剩：栈帧第二字段语义（如 `90_00_N0` 活动帧 `(100,62,0)` 的 62、`90_02_n2`
+`(15,61,0)` 的 61，不总等于标签/调用点，且可能超出该脚本 token 数）、以及场景块角色层记录内部分参数/
+15×0x80 角色槽/音频通道参数字段。但官方 exe 已能接受当前写出值并完整运行与继续存档，故存档互通
+已验证成立。
+
+## 角色层 / 音频通道字段解码与剩余 opcode 导入 (v3.14)
+
+### 场景块 `0x0e74`（450×41 字节，15 组×30 条）
+- 场景块并非单独 BG 名+actor 块，而是 `exe E+0xe6fae` 的 450 条 41 字节场景记录完整快照
+  （15 组×30 条；组 0..4=背景层，组 5..14=10 个角色层槽；组 i 与角色槽 i 对应）。
+- 41 字节布局：`name[32]`、`+0x20 u8 flag`、`+0x21 i32 xoff`、`+0x25 i32 yoff`。
+- 记录由 `0x41a0e0` 写入/解析；写档函数 `0x4527f0` 直接从内存中的 450 条记录快照到 `0x0e74`。
+  - 组 5..14（角色层）：`+0x21` 由 `0x41a2d0` 设值 `((1280 - sprite_width)/2)`；这里读
+    自 `word[this+0x2aa5e0]=1280` 与角色表 `this + slot*0x2c + 0x25bb0` 的宽度；`+0x25`
+    取 `[this+0x7a11f3]`（存档中恒 0）；`+0x20` 为层标志（存档中恒 0）。
+  - 例：C08c 宽 743 → xoff (1280-743)/2=268=0x10c；C08b 宽 601 → 339=0x153；
+    C03a 宽 659 → 310；C05a 743 → 268；C02a 841 → 219；C06a 753 → 263；C08g 701 → 289。
+- 0x434e00 逐组读取 15 条记录，0x433e40 将 chunk6 transform 拷入层对象后执行 `x += xoff`,
+  `y += yoff`，并将 `+0x20` 存到层对象 `+0xa0`。
+
+### 角色槽 `0x5686`（15×0x80 = exe 0x418510 快照）
+- 由 `0x415fe0(E+0x570be + i*0x9884,0,1)` + `0x418510(obj, dest)` 从对象 `+0x104` 起拷贝
+  0x80 字节，对应 15 层 transform：
+  - `+0x00 f32 x`, `+0x04 f32 y`（角色位置，相对中心偏移）
+  - `+0x18 f32 sx`, `+0x1c f32 sy`（缩放）
+  - `+0x20..+0x37` 6 个 f32 恒 1.0
+  - `+0x4c u32 图像 canvas 宽`, `+0x50 u32 图像 canvas 高`（槽0 为 BG：1280×720；
+    角色 C08c 743×2048、C08b 601×2048）
+- 已在 `engine.c` 增加 `vm_set_asset_size_cb`：`main.c` 通过 `ui_chara_layers` +
+  `ui_tex_get(layers[0])->cw/ch` 查询真实尺寸；G20/0x6e 设置时自动填 `img_w/img_h`、
+  `rec_xoff=(1280-img_w)/2`；官方读档恢复记录/槽字段；QSAVE 写回相同值与真实 `w/h`。
+- 验证：读官方 `savedata.001.orig` 后 QSAVE，角色记录尾字节与官方逐字节一致
+  （g6 `00 0c 01 00 00 00 00 00 00`、g7 `00 53 01 00 00 00 00 00 00`），槽宽高
+  恢复为 743×2048 / 601×2048（不再硬编码 C08b 也 743）；同场景官方截图与模拟器截图
+  0 像素位移。
+
+### 音频块 `0x5e06`（6×0xd4 = 通道对象 E+0x79c883 stride 0x106 的前 0xd4 快照）
+- 通道记录从对象 +4 开始：`name[192]`、`+0xc0 u32=1`（初始化标志）、
+  `+0xc4 u16 kind`（0=停止/空，1=SE/语音/系统音，4=BGM）、`+0xc8 u32 volume`、
+  `+0xcc u32 pan`、`+0xd0 u32 freq`。
+- 音量换算（exe 0x4510e0）：`percent = (dB + 5000) * 0.0002 * 100 =
+  (dB+5000)/50`，-10000=静音哨兵；官方默认 BGM `0xfffff735`(-2251≈55%)、语音
+  `0xfffffe0b`(-501≈90%)、SE `0xfffffc17`(-1001≈80%)；BGM 频率 `0xac44=44100`。
+  通道1（语音）与其他通道音量不同，ch5 固定 `sse_002` kind=1。
+- `engine.c` 写档按此填 ch0 BGM/其余通道默认值，并仅在 ch0 kind=4 时恢复 BGM；
+  QSAVE 与官方逐字段一致（仅“正播放的一次性 SE 名”不跟踪，写空）。
+
+### 补齐 opcode 导入
+- **G10/0x05** 条件返回（exe 0x426b79）：用 `cond_eval` 判定，真则 `stack_pop()` 返回
+  上一层、假继续下一条；已用 `miniscenario2` 验证 cond=0 继续、glo255=1 时 cond=1 RET。
+- **G20/0x66 dummy_button**：解析 `[u16][u8][5×i16][name@+13]`，layer=`payload[6]+5`
+  （TakeItem00/miniscenario2 中为层5 `dummy_button`）；无视觉/资源，记录 trace。
+- **G30/0x65**（2018 引擎）：停止语音/循环通道 → `SND_VOICE_STOP`；
+  **G30/0x196**（2018 引擎脚本 415 处）：`[00 00][0x270f] + SE名@+4` → 按 `SND_SE_PLAY`
+  播放（如 `SEH_F_02_L11_` 等）。
+- **G40/0x28/0x29/0x2a/0x2b/0x2c/0x18**（exe 0x42b680 跳转表）：
+  - 0x28 开关对象 0x200101（`0x7a05b5`）；0x29 开关 0x200102（`0x7a05b9/bd/c1`）；
+    0x2a 非零带 `[on][bank][idx u16]` 条件（0x42dc60 变量比较）启用 0x200102；
+  - 0x2b 反相设置 `0x5a6c16`（payload 1→0，0→1）；0x2c payload 1/2 在淡入淡出完成后
+    关闭 0x200101/0x200102；0x18 进入引き継ぎ存档选择（置 pending 标记）。
+- **G00/0x02..0x06** 均由文本分支处理为 SAY/NARR（0x02 旁白、0x03/05 带语音、
+  0x04 主人公、0x06 特殊文本）；盘点后旧作/新作脚本中已无完全未识别的 opcode。
+
+### 仍属部分/待补
+- `G10/0x08`：arg3 仍返回状态画面模态，arg1/2 仅记录 `savedata.997/996/995` 目标，未真正
+  落盘内部快照（模拟器流程不依赖）；`G10/0x07` 仅记录复位。
+- `G40/0x18` 引き継ぎ存档选择器仅置 `g40_inherit_pending`，未绘制独立选择 UI。
+- `G40/0x2a` 条件按模拟器变量库近似（bank/idx 仍可能与 exe 0x42dc60 参数语义有差异）。
+- 调用栈帧第二字段语义、场景记录 `+0x25` 非零情况（官方恒0）、正在播放的一次性 SE/语音名
+  尚未写入音频快照。

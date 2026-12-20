@@ -1,0 +1,15 @@
+#ifndef AUDIO_H
+#define AUDIO_H
+
+#include <stdint.h>
+#include "engine.h"
+
+int  audio_init(const char *srp_pac_path);
+void audio_shutdown(void);
+void audio_on_sound(int kind, const char *name, int arg);
+void audio_pump(void);
+const char *audio_bgm_name(void);
+uint64_t audio_bgm_pos_frames(void);
+void audio_restore_bgm(const char *name, uint64_t pos_frames);
+
+#endif

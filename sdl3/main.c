@@ -1,0 +1,4140 @@
+#include <SDL3/SDL.h>
+#include <SDL3_ttf/SDL_ttf.h>
+#include "engine.h"
+#include "ui_assets.h"
+#include "cfg.h"
+#include "audio.h"
+#include "debug.h"
+#include "official_tmpl.inc"
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <time.h>
+#include <math.h>
+#include <strings.h>
+#include <sys/stat.h>
+
+#define WIN_W 1280
+#define WIN_H 720
+
+static TTF_Font *g_font;
+static TTF_Font *g_font_small;
+static TTF_Font *g_font_choice;
+/* slot list text: "No.xxx" meta line uses a smaller size than date/summary,
+   matching the real LOAD/SAVE screen (verified against Lutris captures) */
+static TTF_Font *g_font_slot_no;
+static TTF_Font *g_font_slot;
+/* CG gallery layout from [VIEW] config (verified against Lutris capture):
+   VIEW_GRAPHIC_COUNT=id,xoff,yoff,font_h,color ; VIEW_CG_PERCENT=id,x,y ;
+   VIEW_NUMBER_SIZE=w,h  (sys_number digit atlas 20x26 drawn per digit) */
+static TTF_Font *g_font_gal;
+typedef struct {
+    int count_xoff, count_yoff, count_font_h;
+    unsigned count_color;
+    int pct_x, pct_y, num_w, num_h;
+} ViewCfg;
+static ViewCfg g_vcfg = { 10, 10, 12, 0xffffffu, 1031, 86, 20, 26 };
+static void load_view_cfg(void) {
+    const char *v = cfg_get("VIEW", "VIEW_GRAPHIC_COUNT");
+    if (v && *v) {
+        int id = 1, x = 10, y = 10, sz = 12;
+        unsigned col = 0xffffffu;
+        int got = sscanf(v, "%d,%d,%d,%d,0x%x", &id, &x, &y, &sz, &col);
+        if (got < 4) got = sscanf(v, "%d,%d,%d,%d,%x", &id, &x, &y, &sz, &col);
+        if (got >= 3) {
+            g_vcfg.count_xoff = x;
+            g_vcfg.count_yoff = y;
+            if (got >= 4 && sz > 0) g_vcfg.count_font_h = sz;
+            if (got >= 5) g_vcfg.count_color = col;
+        }
+    }
+    v = cfg_get("VIEW", "VIEW_CG_PERCENT");
+    if (v && *v) {
+        int id = 1, x = 1031, y = 86;
+        if (sscanf(v, "%d,%d,%d", &id, &x, &y) >= 3) { g_vcfg.pct_x = x; g_vcfg.pct_y = y; }
+    }
+    v = cfg_get("VIEW", "VIEW_NUMBER_SIZE");
+    if (v && *v) {
+        int w = 20, h = 26;
+        if (sscanf(v, "%d,%d", &w, &h) >= 2 && w > 0 && h > 0) {
+            g_vcfg.num_w = w; g_vcfg.num_h = h;
+        }
+    }
+}
+static SDL_Renderer *g_ren;
+static SDL_Window *g_win;
+static SDL_Texture *g_frame_tex;   /* 1280x720 offscreen frame (enables captures) */
+
+/* G20/0x0385 captured frames stored as "capdata%03d" background textures */
+#define CAP_MAX 16
+typedef struct { int used; int slot; UiTex t; } CapEntry;
+static CapEntry g_caps[CAP_MAX];
+
+static UiTex *capture_lookup(const char *name) {
+    if (!name || strncmp(name, "capdata", 7) != 0) return NULL;
+    const char *q = name + 7;
+    if (*q < '0' || *q > '9') return NULL;
+    int slot = atoi(q);
+    for (int i = 0; i < CAP_MAX; i++)
+        if (g_caps[i].used && g_caps[i].slot == slot && g_caps[i].t.tex)
+            return &g_caps[i].t;
+    return NULL;
+}
+
+static void capture_free_all(void) {
+    for (int i = 0; i < CAP_MAX; i++) {
+        if (g_caps[i].t.tex) SDL_DestroyTexture(g_caps[i].t.tex);
+        memset(&g_caps[i], 0, sizeof(g_caps[i]));
+    }
+}
+
+static void on_vm_capture(int slot) {
+    if (!g_frame_tex || !g_ren) return;
+    SDL_Texture *prev = SDL_GetRenderTarget(g_ren);
+    if (!SDL_SetRenderTarget(g_ren, g_frame_tex)) return;
+    SDL_Surface *ss = SDL_RenderReadPixels(g_ren, NULL);
+    SDL_SetRenderTarget(g_ren, prev);
+    if (!ss) return;
+    int w = ss->w, h = ss->h;
+    /* force an opaque capture: render-target readback may leave alpha 0,
+       and the captured frame is drawn full-screen as an opaque background */
+    SDL_Surface *op = SDL_ConvertSurface(ss, SDL_PIXELFORMAT_ARGB8888);
+    if (op) {
+        SDL_LockSurface(op);
+        uint8_t *px = (uint8_t *)op->pixels;
+        for (int y = 0; y < op->h; y++) {
+            uint8_t *row = px + (size_t)y * op->pitch;
+            for (int x = 0; x < op->w; x++) row[x * 4 + 3] = 255;
+        }
+        SDL_UnlockSurface(op);
+        SDL_DestroySurface(ss);
+        ss = op;
+    }
+    SDL_Texture *tx = SDL_CreateTextureFromSurface(g_ren, ss);
+    SDL_DestroySurface(ss);
+    if (!tx) return;
+    int idx = -1, freei = -1;
+    for (int i = 0; i < CAP_MAX; i++) {
+        if (g_caps[i].used && g_caps[i].slot == slot) { idx = i; break; }
+        if (!g_caps[i].used && freei < 0) freei = i;
+    }
+    if (idx < 0) idx = freei;
+    if (idx < 0) { idx = 0; if (g_caps[0].t.tex) SDL_DestroyTexture(g_caps[0].t.tex); }
+    CapEntry *e = &g_caps[idx];
+    memset(e, 0, sizeof(*e));
+    e->used = 1;
+    e->slot = slot;
+    e->t.tex = tx;
+    e->t.w = w; e->t.h = h;
+    e->t.cw = WIN_W; e->t.ch = WIN_H;
+    e->t.px = 0; e->t.py = 0; e->t.pt = 0;
+    if (getenv("SIM_TRACE")) fprintf(stderr, "[capture] slot=%d %dx%d\n", slot, w, h);
+}
+
+typedef struct { char action[32]; int x, y, w, h, sx, sy; } BarBtn;
+static BarBtn g_bar_btns[32];
+static int g_bar_n;
+/* [MESSAGEWINDOW] TWM/TWB groups:
+   group 1 = right-edge vertical menu (TWM_*_01), group 2 = bottom toolbar (TWM_*_02) */
+typedef struct { char action[32]; int x, y, w, h, sx, sy; } SideBtn;
+static SideBtn g_side_btns[8];
+static int g_side_n;
+static int g_side_gx, g_side_gy, g_side_gw, g_side_gh;
+static int g_side_open;
+static float g_side_alpha;
+static int g_side_fading;
+static Uint64 g_side_fade_t0;
+static int g_side_hover = -1;
+static int g_side_pressed;
+static int g_want_exit = 0;
+static void side_menu_close_immediate(void);
+static int g_bar_w, g_bar_h, g_bar_gx, g_bar_gy;
+/* 2018 build TWB layouts (driven by TEXT_BUTTON_TYPE_01/02):
+   - TYPE_01=2: group 1 is a top hover menu (canvas TWM_*_01 anchored top-left)
+   - TYPE_02=0: group 0 is a persistent toolbar on the message window canvas
+     (button coords are relative to MW_DRAW_POS_X/Y; frame = sys_window_frame) */
+static BarBtn g_top_btns[16];
+static int g_top_n;
+static int g_top_h = 48;
+static int g_top_press = -1;
+static int g_top_in_strip;
+static BarBtn g_ptb_btns[16];
+static int g_ptb_n;
+static int g_ptb_press = -1;
+static float g_bottom_off = 78.0f;
+static int g_bottom_anim;
+static Uint64 g_bottom_t0;
+static int g_bottom_hover;
+static int g_text_hidden;
+static int g_log_open;
+static int g_log_page;
+#define LOG_MAX 256
+typedef struct { char speaker[96]; char text[4096]; } LogEnt;
+static LogEnt g_log[LOG_MAX];
+static int g_log_n;
+
+/* REAL delete-confirm dialog (captured via Lutris GE-Proton):
+   453..826 x 270..429 outer 1px #d8d8d8 frame, vertical translucent dark
+   gradient, message at y306, YES/NO 104x26 outlined boxes at y368..393 */
+static TTF_Font *g_font_dialog_msg;
+static TTF_Font *g_font_dialog_btn;
+static int g_sl_del_armed;   /* データ削除 mode armed */
+static int g_sl_del_dialog;  /* confirmation dialog open */
+static int g_sl_del_id;      /* slot id pending deletion */
+static void slot_delete_dialog_draw(Uint8 ga);
+
+/* save/load slot screen state */
+static int g_sl_open;        /* 0 closed, 1 load screen, 2 save screen */
+static int g_sl_page;        /* 0..SAVE_PAGE_MAX-1 */
+static int g_sl_auto;        /* 1 = auto-save slot view */
+static int g_sl_cursor;      /* 0..9 */
+static int g_sl_exists[10];
+static char g_sl_sum[10][240];
+static uint64_t g_sl_ts[10];
+static SDL_Texture *g_sl_tex[10];
+static SDL_Surface *g_sl_thumbsrc;
+static int g_sl_need_thumb;
+static float g_sl_alpha = 1.0f;
+static int g_sl_closing;
+static Uint64 g_sl_anim_t0;
+static float g_sl_anim_from = 0.0f, g_sl_anim_to = 1.0f;
+static Uint64 g_sl_anim_dur = 350;
+static char g_shown_bg[64];
+static char g_prev_bg[64];
+static UiTex *g_bgtex = NULL;
+static int g_bg_kind;
+static int g_prev_kind;
+static UiTex *g_prev_tex;
+static int g_trans_type;
+static Uint64 g_trans_t0, g_trans_dur;
+static char g_fx_shown[64];
+static Uint64 g_fx_t0;
+static Uint64 g_wait_until;
+/* state captured when the status (侵食度) HUD button launches miniscenario3
+   from an EV_WAIT map frame; restored after the modal overlay is dismissed */
+typedef struct {
+    int valid;
+    Event ev;
+    int have;
+    Uint64 wait_remain;
+} StatusReturn;
+static StatusReturn g_stat_ret;
+static void status_overlay_dismiss(Event *ev, int *have, int *sel) {
+    vm_status_close();
+    if (g_stat_ret.valid) {
+        *ev = g_stat_ret.ev;
+        *have = g_stat_ret.have;
+        g_wait_until = SDL_GetTicks() + g_stat_ret.wait_remain;
+        g_stat_ret.valid = 0;
+    } else {
+        *have = 0;
+    }
+    *sel = 0;
+}
+static float g_mouse_x = WIN_W / 2.0f, g_mouse_y = WIN_H / 2.0f;
+static int g_mouse_down;
+static int g_choice_press = -1;
+static int g_menu_press = -1;
+
+/* ---- toasts ---- */
+#define MAXTOAST 6
+static char g_toast[MAXTOAST][160];
+static Uint64 g_toast_t[MAXTOAST];
+
+static void push_toast(const char *m) {
+    for (int i = 0; i < MAXTOAST - 1; i++) {
+        memcpy(g_toast[i], g_toast[i + 1], sizeof(g_toast[i]));
+        g_toast_t[i] = g_toast_t[i + 1];
+    }
+    snprintf(g_toast[MAXTOAST - 1], sizeof(g_toast[0]), "%s", m);
+    g_toast_t[MAXTOAST - 1] = SDL_GetTicks();
+}
+
+/* ---- rendered-text texture cache (bounded LRU) --------------------------
+   Text was previously re-rendered (TTF_RenderText_Blended) into a brand new
+   texture and destroyed again on every frame, for every line.  On long runs
+   that floods the renderer with texture alloc/free churn (and slowly grows
+   driver-side memory).  Cache the rendered glyph textures instead, keyed by
+   (font, colour, string), with a hard count/byte budget and LRU eviction. */
+#define TXT_BUCKETS 512
+#define TXT_MAX_ENT 768
+#define TXT_BUDGET_BYTES (16u * 1024u * 1024u)
+
+typedef struct TextEnt {
+    struct TextEnt *hnext;
+    struct TextEnt *prev, *next;
+    uint64_t hash;
+    TTF_Font *font;
+    SDL_Color col;
+    char *text;
+    SDL_Texture *tex;
+    int w, h;
+    size_t bytes;
+    Uint64 last;
+} TextEnt;
+
+static TextEnt *g_txt_bucket[TXT_BUCKETS];
+static TextEnt *g_txt_head, *g_txt_tail;
+static int g_txt_n;
+static size_t g_txt_bytes;
+static Uint64 g_txt_seq;
+
+static uint64_t txt_hash(TTF_Font *font, const char *s, SDL_Color c) {
+    uint64_t h = 1469598103934665603ULL;
+    uintptr_t fp = (uintptr_t)font;
+    for (int i = 0; i < (int)sizeof(fp); i++) { h ^= (fp >> (i * 8)) & 0xff; h *= 1099511628211ULL; }
+    uint32_t cv = ((uint32_t)c.r << 24) | ((uint32_t)c.g << 16) | ((uint32_t)c.b << 8) | c.a;
+    h ^= cv; h *= 1099511628211ULL;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= *p; h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void txt_lru_remove(TextEnt *e) {
+    if (e->prev) e->prev->next = e->next; else g_txt_head = e->next;
+    if (e->next) e->next->prev = e->prev; else g_txt_tail = e->prev;
+    e->prev = e->next = NULL;
+}
+
+static void txt_lru_push(TextEnt *e) {
+    e->prev = NULL;
+    e->next = g_txt_head;
+    if (g_txt_head) g_txt_head->prev = e;
+    g_txt_head = e;
+    if (!g_txt_tail) g_txt_tail = e;
+}
+
+static void txt_bucket_remove(TextEnt *e) {
+    int b = (int)(e->hash % TXT_BUCKETS);
+    TextEnt **pp = &g_txt_bucket[b];
+    while (*pp) {
+        if (*pp == e) { *pp = e->hnext; break; }
+        pp = &(*pp)->hnext;
+    }
+    e->hnext = NULL;
+}
+
+static void txt_free(TextEnt *e) {
+    txt_bucket_remove(e);
+    txt_lru_remove(e);
+    if (e->tex) SDL_DestroyTexture(e->tex);
+    if (e->bytes && g_txt_bytes >= e->bytes) g_txt_bytes -= e->bytes; else g_txt_bytes = 0;
+    free(e->text);
+    free(e);
+    if (g_txt_n > 0) g_txt_n--;
+}
+
+static void text_cache_shutdown(void) {
+    TextEnt *e = g_txt_head;
+    while (e) { TextEnt *n = e->next; txt_free(e); e = n; }
+    memset(g_txt_bucket, 0, sizeof(g_txt_bucket));
+    g_txt_head = g_txt_tail = NULL;
+    g_txt_n = 0; g_txt_bytes = 0;
+}
+
+static void draw_text_cached(TTF_Font *font, const char *s, float x, float y, SDL_Color col) {
+    if (!s || !*s || !font) return;
+    uint64_t h = txt_hash(font, s, col);
+    int b = (int)(h % TXT_BUCKETS);
+    for (TextEnt *e = g_txt_bucket[b]; e; e = e->hnext) {
+        if (e->hash == h && e->font == font &&
+            e->col.r == col.r && e->col.g == col.g && e->col.b == col.b && e->col.a == col.a &&
+            strcmp(e->text, s) == 0) {
+            e->last = ++g_txt_seq;
+            txt_lru_remove(e);
+            txt_lru_push(e);
+            SDL_FRect dst = { x, y, (float)e->w, (float)e->h };
+            SDL_RenderTexture(g_ren, e->tex, NULL, &dst);
+            return;
+        }
+    }
+    SDL_Surface *surf = TTF_RenderText_Blended(font, s, 0, col);
+    if (!surf) return;
+    SDL_Texture *tex = SDL_CreateTextureFromSurface(g_ren, surf);
+    int w = surf->w, hh = surf->h;
+    SDL_DestroySurface(surf);
+    if (!tex) return;
+    TextEnt *e = (TextEnt *)calloc(1, sizeof(*e));
+    char *copy = NULL;
+    if (e) copy = strdup(s);
+    if (!e || !copy) {
+        free(e); free(copy); SDL_DestroyTexture(tex);
+        return;
+    }
+    e->hash = h; e->font = font; e->col = col; e->text = copy;
+    e->tex = tex; e->w = w; e->h = hh;
+    e->bytes = (size_t)w * (size_t)hh * 4u;
+    e->last = ++g_txt_seq;
+    e->hnext = g_txt_bucket[b];
+    g_txt_bucket[b] = e;
+    txt_lru_push(e);
+    g_txt_n++; g_txt_bytes += e->bytes;
+    /* enforce bounds with LRU eviction (keep the entry we just created) */
+    while ((g_txt_n > TXT_MAX_ENT || g_txt_bytes > TXT_BUDGET_BYTES) &&
+           g_txt_tail && g_txt_tail != e) {
+        txt_free(g_txt_tail);
+    }
+    SDL_FRect dst = { x, y, (float)w, (float)hh };
+    SDL_RenderTexture(g_ren, tex, NULL, &dst);
+}
+
+/* ---- basic draw ---- */
+static void draw_text(const char *s, float x, float y, SDL_Color col) {
+    draw_text_cached(g_font, s, x, y, col);
+}
+
+static void draw_text_font(TTF_Font *font, const char *s, float x, float y, SDL_Color col) {
+    draw_text_cached(font, s, x, y, col);
+}
+
+static void draw_text_shadow(const char *s, float x, float y, SDL_Color col) {
+    draw_text(s, x + 1.5f, y + 1.5f, (SDL_Color){10, 8, 14, 190});
+    draw_text(s, x, y, col);
+}
+
+static void draw_text_small(const char *s, float x, float y, SDL_Color col) {
+    draw_text_cached(g_font_small, s, x, y, col);
+}
+
+static int utf8_len(unsigned char c) {
+    if ((c & 0x80) == 0) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+/* ---- wrapped-text layout cache ----------------------------------------
+   draw_wrapped() used to shape every growing prefix of the line with
+   TTF_GetStringSize on every frame (O(n^2) shaping per frame).  Cache the
+   resulting line split per (maxw, text); rendering each line then goes
+   through the rendered-text texture cache above. */
+#define WRAP_SLOTS 32
+#define WRAP_MAX_LINES 96
+#define WRAP_LINE_MAX 2048
+
+typedef struct {
+    int used;
+    char *text;
+    float maxw;
+    int nl;
+    char *lines[WRAP_MAX_LINES];
+    Uint64 last;
+} WrapEnt;
+
+static WrapEnt g_wrap[WRAP_SLOTS];
+static Uint64 g_wrap_seq;
+
+static void wrap_shutdown(void) {
+    for (int i = 0; i < WRAP_SLOTS; i++) {
+        WrapEnt *w = &g_wrap[i];
+        if (!w->used) continue;
+        for (int k = 0; k < w->nl; k++) free(w->lines[k]);
+        free(w->text);
+        memset(w, 0, sizeof(*w));
+    }
+}
+
+static float draw_wrapped(const char *text, float x, float y, float maxw,
+                          float lineh, SDL_Color col) {
+    if (!text) return y;
+    WrapEnt *hit = NULL;
+    for (int i = 0; i < WRAP_SLOTS; i++) {
+        WrapEnt *w = &g_wrap[i];
+        if (w->used && w->maxw == maxw && strcmp(w->text, text) == 0) { hit = w; break; }
+    }
+    if (!hit) {
+        static char wlines[WRAP_MAX_LINES][WRAP_LINE_MAX];
+        int nl = 0;
+        char line[WRAP_LINE_MAX];
+        int ll = 0;
+        line[0] = 0;
+        const char *p = text;
+        while (*p) {
+            int n = utf8_len((unsigned char)*p);
+            if (*p == '\n') {
+                if (nl < WRAP_MAX_LINES)
+                    snprintf(wlines[nl++], WRAP_LINE_MAX, "%s", line);
+                ll = 0;
+                line[0] = 0;
+                p++;
+                continue;
+            }
+            char ch[8];
+            memcpy(ch, p, (size_t)n);
+            ch[n] = 0;
+            char test[2200];
+            snprintf(test, sizeof(test), "%s%s", line, ch);
+            int tw = 0, th = 0;
+            TTF_GetStringSize(g_font, test, 0, &tw, &th);
+            if (tw > (int)maxw && ll > 0) {
+                if (nl < WRAP_MAX_LINES)
+                    snprintf(wlines[nl++], WRAP_LINE_MAX, "%s", line);
+                ll = 0;
+                line[0] = 0;
+                snprintf(line, sizeof(line), "%s", ch);
+                ll = (int)strlen(line);
+            } else {
+                snprintf(line, sizeof(line), "%s", test);
+                ll = (int)strlen(line);
+            }
+            p += n;
+        }
+        if (line[0]) {
+            if (nl < WRAP_MAX_LINES)
+                snprintf(wlines[nl++], WRAP_LINE_MAX, "%s", line);
+        }
+        int slot = -1;
+        for (int i = 0; i < WRAP_SLOTS; i++) if (!g_wrap[i].used) { slot = i; break; }
+        if (slot < 0) {
+            Uint64 oldest = UINT64_MAX;
+            for (int i = 0; i < WRAP_SLOTS; i++)
+                if (g_wrap[i].last < oldest) { oldest = g_wrap[i].last; slot = i; }
+        }
+        WrapEnt *w = &g_wrap[slot];
+        if (w->used) {
+            for (int k = 0; k < w->nl; k++) free(w->lines[k]);
+            free(w->text);
+        }
+        memset(w, 0, sizeof(*w));
+        w->used = 1;
+        w->text = strdup(text);
+        w->maxw = maxw;
+        w->nl = nl;
+        for (int k = 0; k < nl; k++) w->lines[k] = strdup(wlines[k]);
+        if (!w->text) { w->used = 0; return y; }
+        w->last = ++g_wrap_seq;
+        hit = w;
+    } else {
+        hit->last = ++g_wrap_seq;
+    }
+    for (int i = 0; i < hit->nl; i++) {
+        if (hit->lines[i] && hit->lines[i][0]) {
+            draw_text_shadow(hit->lines[i], x, y, col);
+            y += lineh;
+        } else {
+            y += lineh;
+        }
+    }
+    return y;
+}
+
+static SDL_FRect g_choice_rects[12];
+static int g_n_choice_rects;
+
+static int load_fonts(void) {
+    const char *paths[] = {
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+        "/usr/share/fonts/truetype/vlgothic/VL-Gothic-Regular.ttf",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        NULL
+    };
+    int fs = cfg_int("MESSAGEWINDOW", "TEXT_FONT", 26);
+    int rubi = cfg_int("MESSAGEWINDOW", "RUBI_FONT_SIZE", 13);
+    int cfs = cfg_int("SELECT", "SELECT_TEXT_FONT_SIZE", 24);
+    const char *picked = NULL;
+    for (int i = 0; paths[i]; i++) {
+        g_font = TTF_OpenFont(paths[i], (float)fs * 0.92f);
+        if (g_font) { picked = paths[i]; break; }
+    }
+    if (!g_font) return 0;
+    g_font_small = TTF_OpenFont(picked, (float)rubi);
+    if (!g_font_small) g_font_small = g_font;
+    g_font_choice = TTF_OpenFont(picked, (float)cfs * 0.92f);
+    if (!g_font_choice) g_font_choice = g_font;
+    /* slot list uses a serif face in the original game; fall back gracefully */
+    const char *serifp = "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc";
+    load_view_cfg();
+    g_font_gal = TTF_OpenFont(serifp, (float)g_vcfg.count_font_h);
+    if (!g_font_gal) g_font_gal = g_font_small;
+    g_font_slot_no = TTF_OpenFont(serifp, 16.0f);
+    if (!g_font_slot_no) g_font_slot_no = g_font_small;
+    g_font_slot = TTF_OpenFont(serifp, 20.0f);
+    if (!g_font_slot) g_font_slot = g_font;
+    g_font_dialog_msg = TTF_OpenFont(serifp, 22.0f);
+    if (!g_font_dialog_msg) g_font_dialog_msg = g_font_slot;
+    g_font_dialog_btn = TTF_OpenFont(serifp, 26.0f);
+    if (!g_font_dialog_btn) g_font_dialog_btn = g_font_slot;
+    return 1;
+}
+
+static void fill_rect(float x, float y, float w, float h, Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    SDL_SetRenderDrawColor(g_ren, r, g, b, a);
+    SDL_FRect fr = { x, y, w, h };
+    SDL_RenderFillRect(g_ren, &fr);
+}
+
+static void stroke_rect(float x, float y, float w, float h, Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    SDL_SetRenderDrawColor(g_ren, r, g, b, a);
+    SDL_FRect fr = { x, y, w, h };
+    SDL_RenderRect(g_ren, &fr);
+}
+
+static void draw_background(void) {
+    for (int i = 0; i < 72; i++) {
+        int r = 12 + i * 2 / 3;
+        int g = 14 + i / 3;
+        int b = 30 + i;
+        fill_rect(0, (float)(i * 10), WIN_W, 10, (Uint8)r, (Uint8)g, (Uint8)b, 255);
+    }
+}
+
+/* G00/0x50 selects the message-window graphic sheet: sys_window_*01 / *02 */
+static int win_style(void) {
+    int st = vm_win_style();
+    if (st < 1 || st > 2) st = 1;
+    return st;
+}
+static void win_asset(char *out, size_t n, const char *base) {
+    snprintf(out, n, "%s%02d", base, win_style());
+}
+
+/* draw a UI asset anchored to the bottom of its own canvas (asset place_* metadata) */
+static void draw_asset_bottom(const char *name, int tint) {
+    UiTex *t = ui_tex_get(g_ren, name, tint);
+    if (!t || !t->tex) return;
+    ui_draw_scaled(t, (float)t->px, (float)(WIN_H - t->ch + t->pt),
+                   (float)t->w, (float)t->h);
+}
+
+/* draw asset placed inside a canvas whose top-left is (ox,oy) */
+static void draw_asset_in_canvas(const char *name, int tint, float ox, float oy) {
+    UiTex *t = ui_tex_get(g_ren, name, tint);
+    if (!t || !t->tex) return;
+    ui_draw_scaled(t, ox + (float)t->px, oy + (float)t->pt,
+                   (float)t->w, (float)t->h);
+}
+
+/* bottom toolbar (TWM_*_02): ornamental divider + TWB group-2 buttons.
+   Group 2 uses TEXT_BUTTON_TYPE_02=4 (anchor bottom, 1280x78) and the
+   whole group slides up from below the screen when summoned.  Callable
+   from dialogue, choice boxes and script menus alike. */
+static void draw_bottom_toolbar(void) {
+    if (g_bar_n <= 0) return; /* build without a group-2 hover toolbar */
+    if (g_bottom_off >= (float)g_bar_h - 0.5f) return;
+    char an[64];
+    float bar_x = (float)g_bar_gx;
+    float bar_y = (float)g_bar_gy + g_bottom_off;
+    win_asset(an, sizeof(an), "sys_window_menu_b");
+    draw_asset_in_canvas(an, 0, bar_x, bar_y);
+    win_asset(an, sizeof(an), "sys_window_button");
+    UiTex *btn = ui_tex_get(g_ren, an, 0);
+    if (btn && btn->tex) {
+        for (int i = 0; i < g_bar_n; i++) {
+            BarBtn *b = &g_bar_btns[i];
+            float by = (float)b->y + g_bottom_off;
+            int hov = g_mouse_x >= (float)b->x && g_mouse_x <= (float)(b->x + b->w) &&
+                      g_mouse_y >= by && g_mouse_y <= by + (float)b->h;
+            int st = hov ? (g_mouse_down ? 2 : 1) : 0;
+            float sy = (float)b->sy + (float)(st * b->h);
+            if (sy + b->h > (float)btn->h) sy = (float)b->sy;
+            ui_draw_crop(btn, (float)b->sx, sy, (float)b->w, (float)b->h,
+                         (float)b->x, by, (float)b->w, (float)b->h);
+        }
+    }
+}
+
+static void draw_persistent_toolbar(void) {
+    int mwx = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_X", 0);
+    int mwy = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_Y", 463);
+    char an[64];
+    UiTex *fr;
+    UiTex *sheet;
+    int i;
+    win_asset(an, sizeof(an), "sys_window_frame");
+    fr = ui_tex_get(g_ren, an, 0);
+    if (!fr || !fr->tex) fr = ui_tex_get(g_ren, "sys_window_frame", 0);
+    if (fr && fr->tex) {
+        ui_draw_scaled(fr, (float)mwx + (float)fr->px, (float)mwy + (float)fr->pt,
+                       (float)fr->w, (float)fr->h);
+    }
+    win_asset(an, sizeof(an), "sys_window_button");
+    sheet = ui_tex_get(g_ren, an, 0);
+    if (!sheet || !sheet->tex) return;
+    for (i = 0; i < g_ptb_n; i++) {
+        BarBtn *b = &g_ptb_btns[i];
+        int hov = g_mouse_x >= (float)b->x && g_mouse_x <= (float)(b->x + b->w) &&
+                  g_mouse_y >= (float)b->y && g_mouse_y <= (float)(b->y + b->h);
+        int st = hov ? ((g_ptb_press == i && g_mouse_down) ? 2 : 1) : 0;
+        float sy = (float)b->sy + (float)(st * b->h);
+        if (sy + (float)b->h > (float)sheet->h) sy = (float)b->sy;
+        ui_draw_crop(sheet, (float)b->sx, sy, (float)b->w, (float)b->h,
+                     (float)b->x, (float)b->y, (float)b->w, (float)b->h);
+    }
+}
+
+static void draw_top_hover_menu(void) {
+    char an[64];
+    UiTex *bg;
+    UiTex *sheet;
+    int i;
+    win_asset(an, sizeof(an), "sys_window_menu_a");
+    bg = ui_tex_get(g_ren, an, 0);
+    if (bg && bg->tex)
+        ui_draw_scaled(bg, 0.0f, 0.0f, (float)WIN_W, (float)g_top_h);
+    win_asset(an, sizeof(an), "sys_window_button");
+    sheet = ui_tex_get(g_ren, an, 0);
+    if (!sheet || !sheet->tex) return;
+    for (i = 0; i < g_top_n; i++) {
+        BarBtn *b = &g_top_btns[i];
+        int hov = g_mouse_y < (float)g_top_h &&
+                  g_mouse_x >= (float)b->x && g_mouse_x <= (float)(b->x + b->w) &&
+                  g_mouse_y >= (float)b->y && g_mouse_y <= (float)(b->y + b->h);
+        int st = hov ? ((g_top_press == i && g_mouse_down) ? 2 : 1) : 0;
+        float sy = (float)b->sy + (float)(st * b->h);
+        if (sy + (float)b->h > (float)sheet->h) sy = (float)b->sy;
+        ui_draw_crop(sheet, (float)b->sx, sy, (float)b->w, (float)b->h,
+                     (float)b->x, (float)b->y, (float)b->w, (float)b->h);
+    }
+}
+
+static int ptb_hit(float mx, float my) {
+    int i;
+    for (i = 0; i < g_ptb_n; i++) {
+        BarBtn *b = &g_ptb_btns[i];
+        if (mx >= (float)b->x && mx <= (float)(b->x + b->w) &&
+            my >= (float)b->y && my <= (float)(b->y + b->h)) return i;
+    }
+    return -1;
+}
+
+static int top_hover_hit(float mx, float my) {
+    int i;
+    if (my >= (float)g_top_h) return -1;
+    for (i = 0; i < g_top_n; i++) {
+        BarBtn *b = &g_top_btns[i];
+        if (mx >= (float)b->x && mx <= (float)(b->x + b->w) &&
+            my >= (float)b->y && my <= (float)(b->y + b->h)) return i;
+    }
+    return -1;
+}
+
+/* click-wait animation (CW_* config) with style-specific sheet; shown while
+   the engine waits for a click / choice (also for narration without the
+   message-window band) */
+static void draw_click_wait_anim(void) {
+    int mwx = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_X", 0);
+    int mwy = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_Y", 463);
+    char an[64];
+    int cwx = mwx + cfg_int("MESSAGEWINDOW", "CW_DRAW_POS_X", 1103);
+    int cwy = mwy + cfg_int("MESSAGEWINDOW", "CW_DRAW_POS_Y", 177);
+    int cww = cfg_int("MESSAGEWINDOW", "CW_DRAW_WIDTH", 36);
+    int cwh = cfg_int("MESSAGEWINDOW", "CW_DRAW_HEIGHT", 36);
+    int cwt = cfg_int("MESSAGEWINDOW", "CW_DRAW_TIME", 50);
+    int cwp = cfg_int("MESSAGEWINDOW", "CW_DRAW_PAT", 28);
+    win_asset(an, sizeof(an), "sys_click_wait");
+    UiTex *cw = ui_tex_get(g_ren, an, 0);
+    if (cw && cw->tex && cwp > 0) {
+        static Uint64 t0 = 0;
+        Uint64 now = SDL_GetTicks();
+        if (!t0) t0 = now;
+        int fr = (int)((now - t0) / (Uint64)(cwt > 0 ? cwt : 50)) % cwp;
+        float sx = (cwp > 1) ? (float)fr * (float)(cw->w - cww) / (float)(cwp - 1) : 0.0f;
+        ui_draw_crop(cw, sx, 0, (float)cww, (float)cwh,
+                     (float)cwx, (float)cwy, (float)cww, (float)cwh);
+    }
+}
+
+static void draw_dialogue_ui(int emit_voice, const char *voice) {
+    int mwx = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_X", 0);
+    int mwy = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_Y", 463);
+    char an[64];
+    /* message window base (MW_DRAW_POS_*, asset place_top inside its canvas) */
+    win_asset(an, sizeof(an), "sys_window_base");
+    draw_asset_in_canvas(an, 1, (float)mwx, (float)mwy);
+    draw_bottom_toolbar();
+    draw_click_wait_anim();
+    (void)emit_voice; (void)voice;
+}
+
+/* message text/name inside the dialogue window (shared by EV_TEXT and a
+   CHOICE that directly follows text: prompt + options shown together) */
+static void draw_dialogue_text(const Event *ev) {
+    int mwx = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_X", 0);
+    int mwy = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_Y", 463);
+    int mww = cfg_int("MESSAGEWINDOW", "MW_DRAW_WIDTH", 1280);
+    int txtx = mwx + cfg_int("MESSAGEWINDOW", "TEXT_DRAW_POS_X", 220);
+    int txty = mwy + cfg_int("MESSAGEWINDOW", "TEXT_DRAW_POS_Y", 137);
+    int npx = mwx + cfg_int("MESSAGEWINDOW", "NP_DRAW_POS_X", 226)
+                  + cfg_int("MESSAGEWINDOW", "NAME_DRAW_PLUS_X", 0);
+    int npy = mwy + cfg_int("MESSAGEWINDOW", "NP_DRAW_POS_Y", 114)
+                  + cfg_int("MESSAGEWINDOW", "NAME_DRAW_PLUS_Y", 0);
+    unsigned char tr, tg, tb;
+    cfg_color("MESSAGEWINDOW", "TEXT_COLOR", 0xffffff, &tr, &tg, &tb);
+    SDL_Color tcol = { tr, tg, tb, 255 };
+    int maxw = mww - 2 * cfg_int("MESSAGEWINDOW", "TEXT_DRAW_POS_X", 220);
+    int lh = TTF_GetFontHeight(g_font) - 2;
+    if (ev->speaker[0]) draw_text_shadow(ev->speaker, (float)npx, (float)npy, tcol);
+    if (ev->speaker[0]) {
+        char qt[4200];
+        snprintf(qt, sizeof(qt), "\xe3\x80\x8c%s\xe3\x80\x8d", ev->text);
+        draw_wrapped(qt, (float)txtx, (float)txty, (float)maxw, (float)lh, tcol);
+    } else {
+        draw_wrapped(ev->text, (float)txtx, (float)txty, (float)maxw, (float)lh, tcol);
+    }
+}
+
+static void draw_choices(Event *ev, int sel) {
+    g_n_choice_rects = 0;
+    if (ev->nopts <= 0) return;
+    /* [SELECT] config + exe 0x433160/0x4333d3: option boxes are the three
+       rows of sys_select (928x67 each, row 0 normal / 1 hover / 2 pressed).
+       The whole option block is vertically centred around SELECT_POSY:
+         y0 = POSY - (n/2)*HEIGHT - (n odd ? NEXT_Y/2 : HEIGHT/2)
+                  - (n-2)*NEXT_Y
+       and each next row steps by HEIGHT + NEXT_Y. */
+    int sw = cfg_int("SELECT", "SELECT_WIDTH", 928);
+    int sh = cfg_int("SELECT", "SELECT_HEIGHT", 67);
+    int posy = cfg_int("SELECT", "SELECT_POSY", 280);
+    int nx = cfg_int("SELECT", "SELECT_NEXT_X", 0);
+    int ny = cfg_int("SELECT", "SELECT_NEXT_Y", 4);
+    int px = cfg_int("SELECT", "SELECT_TEXT_PLUS_X", 0);
+    int py = cfg_int("SELECT", "SELECT_TEXT_PLUS_Y", 0);
+    int n = ev->nopts > 12 ? 12 : ev->nopts;
+    float sx0 = (float)((WIN_W - sw) / 2);
+    float y0 = (float)posy - (float)((n / 2) * sh)
+             - (float)((n & 1) ? (ny / 2) : (sh / 2))
+             - (float)((n - 2) * ny);
+    UiTex *boxes = ui_tex_get(g_ren, "sys_select", 0);
+    int msel = sel;
+    for (int i = 0; i < n; i++) {
+        float rx = sx0 + (float)(i * nx);
+        float ry = y0 + (float)(i * (sh + ny));
+        if (g_mouse_x >= rx && g_mouse_x <= rx + (float)sw &&
+            g_mouse_y >= ry && g_mouse_y <= ry + (float)sh)
+            msel = i;
+    }
+    for (int i = 0; i < n; i++) {
+        float rx = sx0 + (float)(i * nx);
+        float ry = y0 + (float)(i * (sh + ny));
+        SDL_FRect r = { rx, ry, (float)sw, (float)sh };
+        g_choice_rects[i] = r;
+        g_n_choice_rects++;
+        if (boxes && boxes->tex) {
+            int row = (i == msel) ? ((g_mouse_down && g_choice_press == i) ? 2 : 1) : 0;
+            ui_draw_crop(boxes, 0, (float)(row * sh), (float)sw, (float)sh,
+                         rx, ry, (float)sw, (float)sh);
+        }
+        int tw = 0, th = 0;
+        TTF_GetStringSize(g_font_choice, ev->opt_text[i], 0, &tw, &th);
+        SDL_Color colr = (i == msel) ? (SDL_Color){255, 240, 210, 255}
+                                     : (SDL_Color){225, 222, 228, 255};
+        draw_text_font(g_font_choice, ev->opt_text[i],
+                       rx + (sw - tw) / 2.0f + px, ry + (sh - th) / 2.0f + py, colr);
+    }
+}
+
+
+/* ---------- script-driven menus (G10/0x29/0x2b/0x32/0x33/0x34) ---------- */
+static int g_um_hover = -1;
+static int menu_clickable(int i) {
+    MenuItemView it;
+    if (!vm_menu_view_get(i, &it)) return 0;
+    if (!it.visible) return 0;
+    return it.kind == 1 || it.kind == 2 || it.kind == 3 || it.kind == 6;
+}
+static int menu_hit(float mx, float my) {
+    int n = vm_menu_view_count();
+    /* later items are drawn on top: scan backwards */
+    for (int i = n - 1; i >= 0; i--) {
+        MenuItemView it;
+        if (!vm_menu_view_get(i, &it)) continue;
+        if (!menu_clickable(i)) continue;
+        if (it.kind == 2 && it.w <= 0) continue;
+        if (mx >= (float)it.x && mx <= (float)(it.x + it.w) &&
+            my >= (float)it.y && my <= (float)(it.y + it.h))
+            return i;
+    }
+    return -1;
+}
+/* true when the current EV_MENU defines the map HUD UseItem/status buttons
+   as menu items (G10/0x34 0x2020 kind1 special): they are then drawn and
+   clicked through the menu, not the persistent HUD overlay. */
+static int menu_has_special(void) {
+    int n = vm_menu_view_count();
+    for (int i = 0; i < n; i++) {
+        MenuItemView it;
+        if (!vm_menu_view_get(i, &it)) continue;
+        if (it.kind == 1 && (it.special == 1 || it.special == 2)) return 1;
+    }
+    return 0;
+}
+
+static void draw_script_menu(void) {
+    int n = vm_menu_view_count();
+    const char *sheet = vm_menu_sheet();
+    UiTex *sht = NULL;
+    int sheet_tried = 0;
+    int hov = menu_hit(g_mouse_x, g_mouse_y);
+    /* item grid menu (UseItem00 G10/0x33 0x0021): the default selected slot
+       keeps the pink-outline/lit icon; the detail card for the hovered item
+       (G10 icon field 0, e.g. "Item_04_1_0", 643x127) appears only while
+       the mouse pointer is over an occupied item slot (Lutris reference). */
+    int sel_default = -1, hov_item = -1;
+    for (int i = 0; i < n; i++) {
+        MenuItemView tv;
+        if (!vm_menu_view_get(i, &tv) || !tv.visible) continue;
+        if (tv.kind == 6 && sel_default < 0) sel_default = i;
+    }
+    if (hov >= 0) {
+        MenuItemView hv;
+        if (vm_menu_view_get(hov, &hv) && hv.visible && hv.kind == 6) hov_item = hov;
+    }
+    int active_item = (hov_item >= 0) ? hov_item : sel_default;
+    /* MENU_DEF first field: optional menu background (e.g. capdata200 for
+       TakeItem00 item grid, captured by G20/0x0385) */
+    const char *mbg = vm_menu_bg();
+    if (mbg && mbg[0] && strcmp(mbg, "-") != 0) {
+        UiTex *ct = capture_lookup(mbg);
+        if (ct && ct->tex) {
+            ui_draw_scaled(ct, 0, 0, (float)WIN_W, (float)WIN_H);
+        } else {
+            UiTex *bt0 = ui_tex_get(g_ren, mbg, 0);
+            if (bt0 && bt0->tex)
+                ui_draw_scaled(bt0, (float)bt0->px, (float)bt0->pt,
+                               (float)bt0->w, (float)bt0->h);
+        }
+    }
+    /* MENU_DEF base panel (e.g. 2_Select_base, Item_frame): skip the map
+       menu's "0000" dummy and title screens whose base is the background. */
+    const char *base = vm_menu_base();
+    if (base && base[0] && strcmp(base, "0000") != 0 && strcmp(base, "-") != 0 &&
+        strcmp(base, vm_bg_name()) != 0) {
+        UiTex *bt = ui_tex_get(g_ren, base, 0);
+        if (bt && bt->tex)
+            ui_draw_scaled(bt, (float)bt->px, (float)bt->pt, (float)bt->w, (float)bt->h);
+    }
+    for (int i = 0; i < n; i++) {
+        MenuItemView it;
+        if (!vm_menu_view_get(i, &it)) continue;
+        if (!it.visible) continue;
+        if (it.kind == 3) {
+            /* G10/0x33 text/image option button: src/dst rects are given in
+               the sheet's canvas coordinates.  Three stacked states:
+               normal / hover / pressed (source canvas y += 0,h,2h); the
+               sheet texture itself is cropped by (place_x, place_top). */
+            if (!sheet_tried) { sheet_tried = 1; sht = ui_tex_get(g_ren, sheet, 0); }
+            if (sht && sht->tex) {
+                int st = (i == hov) ? ((g_mouse_down && g_menu_press == i) ? 2 : 1) : 0;
+                float sx = (float)it.sx - (float)sht->px;
+                float sy = (float)it.sy + (float)(st * it.h) - (float)sht->pt;
+                float sw = (float)it.w, sh = (float)it.h;
+                float dx = (float)it.x, dy = (float)it.y, dw = (float)it.w, dh = (float)it.h;
+                if (sx < 0) { sw += sx; dx -= sx; dw += sx; sx = 0; }
+                if (sy < 0) { sh += sy; dy -= sy; dh += sy; sy = 0; }
+                if (sx + sw > (float)sht->w) { float cut = sx + sw - (float)sht->w; sw -= cut; dw -= cut; }
+                if (sy + sh > (float)sht->h) { float cut = sy + sh - (float)sht->h; sh -= cut; dh -= cut; }
+                if (sw > 0 && sh > 0)
+                    ui_draw_crop(sht, sx, sy, sw, sh, dx, dy, dw, dh);
+            }
+        } else if (it.kind == 5) {
+            /* G10/0x34 0x2010 image widget: crop the MENU_DEF button sheet
+               at the script rectangle (dst x,y, src x,y, w,h); used for the
+               item-menu detail card and the ITEM/侵食度 badges. */
+            if (!sheet_tried) { sheet_tried = 1; sht = ui_tex_get(g_ren, sheet, 0); }
+            if (sht && sht->tex && it.w > 0 && it.h > 0) {
+                float sx = (float)it.sx - (float)sht->px;
+                float sy = (float)it.sy - (float)sht->pt;
+                ui_draw_crop(sht, sx, sy, (float)it.w, (float)it.h,
+                             (float)it.x, (float)it.y, (float)it.w, (float)it.h);
+            }
+        } else if (it.kind == 6) {
+            /* G10/0x33 0x0021 item icon: script gives the 90x90 source cell
+               in the Item_ico sheet (sx,sy); destination = the slot anchor
+               (x,y).  The sheet stacks normal / hover / pressed rows at
+               source y += (0,1,2)*h. */
+            if (!sheet_tried) { sheet_tried = 1; sht = ui_tex_get(g_ren, sheet, 0); }
+            if (sht && sht->tex && it.w > 0 && it.h > 0) {
+                int st = 0;
+                if (i == active_item)
+                    st = (i == hov && g_mouse_down && g_menu_press == i) ? 2 : 1;
+                float sx = (float)it.sx - (float)sht->px;
+                float sy = (float)it.sy + (float)(st * it.h) - (float)sht->pt;
+                ui_draw_crop(sht, sx, sy, (float)it.w, (float)it.h,
+                             (float)it.x, (float)it.y, (float)it.w, (float)it.h);
+            }
+        } else if (it.kind == 1) {
+            if (it.special == 1 || it.special == 2) {
+                /* map menu HUD buttons: 100x100 cells of map_button
+                   (x=0 UseItem / x=100 status; row 1 normal, row 2 hover) */
+                UiTex *mb = ui_tex_get(g_ren, "map_button", 0);
+                if (mb && mb->tex) {
+                    int st = (i == hov) ? 2 : 1;
+                    ui_draw_crop(mb, it.special == 1 ? 0.0f : 100.0f,
+                                 (float)(st * 100), (float)it.w, (float)it.h,
+                                 (float)it.x, (float)it.y, (float)it.w, (float)it.h);
+                }
+                continue;
+            }
+            if (!sheet_tried) { sheet_tried = 1; sht = ui_tex_get(g_ren, sheet, 0); }
+            if (sht && sht->tex) {
+                /* every interactive sheet stores 3 copies vertically:
+                   normal / hover / pressed (source y += (0,1,2)*h) */
+                int st = (i == hov) ? ((g_mouse_down && g_menu_press == i) ? 2 : 1) : 0;
+                float sy = (float)it.sy + (float)(st * it.h);
+                if (sy + it.h > (float)sht->h) sy = (float)it.sy;
+                ui_draw_crop(sht, (float)it.sx, sy, (float)it.w, (float)it.h,
+                             (float)it.x, (float)it.y, (float)it.w, (float)it.h);
+            }
+        } else if (it.kind == 2) {
+            /* title hit rect: hover/pressed uses the MENU_ON button sheet
+               (e.g. title3_on) cropped at the opcode-provided hit rect */
+            if (i == hov) {
+                if (!sheet_tried) { sheet_tried = 1; sht = ui_tex_get(g_ren, sheet, 0); }
+                if (sht && sht->tex)
+                    ui_draw_crop(sht, (float)it.x, (float)it.y, (float)it.w, (float)it.h,
+                                 (float)it.x, (float)it.y, (float)it.w, (float)it.h);
+            }
+        } else if (it.kind == 4 && it.text[0]) {
+            /* value label: variable name -> integer value */
+            const char *v = it.text;
+            int val = -1;
+            if (v[0] == '$' && v[1] && v[2]) {
+                static const char *bn[7] = { "$tmp", "$glo", "$map", "$sta", "$sys", "$hsc", "$cgv" };
+                for (int b = 0; b < 7; b++) {
+                    size_t bl = strlen(bn[b]);
+                    if (strncmp(v, bn[b], bl) == 0) {
+                        int idx = atoi(v + bl);
+                        val = vm_var_get(b + 1, idx);
+                        break;
+                    }
+                }
+            }
+            if (val >= 0) {
+                char num[32];
+                snprintf(num, sizeof(num), "%d", val);
+                draw_text(num, (float)it.x, (float)it.y, (SDL_Color){255, 255, 255, 255});
+            }
+        }
+    }
+    /* item detail card: only while hovering an occupied item slot */
+    if (hov_item >= 0) {
+        MenuItemView ci;
+        if (vm_menu_view_get(hov_item, &ci) && ci.kind == 6 && ci.text[0]) {
+            UiTex *ct = ui_tex_get(g_ren, ci.text, 0);
+            if (ct && ct->tex) {
+                float cw = (float)ct->w, ch = (float)ct->h;
+                /* real capture: card 643x127 centred horizontally, y=308 */
+                float cx = (float)((WIN_W - ct->w) / 2);
+                ui_draw_crop(ct, 0.0f, 0.0f, cw, ch, cx, 308.0f, cw, ch);
+            }
+        }
+    }
+}
+
+/* ---------- [SYSTEM] and [MENU] config driven menus ---------- */
+static int g_sys_open, g_sys_page = 2, g_sys_max = 5;
+typedef struct { int x, y, w, h; int page, idx, count; char part[48]; } SysHit;
+static SysHit g_sys_hits[128];
+static int g_sys_hit_n;
+
+static int csv_split(char *s, char out[][64], int max) {
+    int n = 0;
+    char *p = s;
+    while (n < max) {
+        char *c = strchr(p, ',');
+        if (c) *c = 0;
+        snprintf(out[n], 64, "%s", p);
+        n++;
+        if (!c) break;
+        p = c + 1;
+        while (*p == ' ') p++;
+    }
+    return n;
+}
+
+static char g_save_dir[640];
+
+/* ---------------- runtime system settings ([SYSTEM] SYS_DEF_*) ---------- */
+static int g_set_textspeed = 6, g_set_autospeed = 6;
+static int g_set_skip = 0, g_set_hskip = 0, g_set_sskip = 0, g_set_vskip = 0, g_set_eskip = 0;
+static int g_set_auto_voice_cut = 1, g_set_read_color = 1, g_set_vulgar = 0;
+static int g_set_rclick = 1, g_set_bwheel = 1, g_set_graphic = 0;
+static int g_set_window_stat = 0, g_set_window_base_draw = 1;
+static int g_set_nsmode = 0, g_set_wsmode = 0, g_set_font = 0;
+/* display settings driven by [GAMESYSTEM] WINDOW_MODE / DEF_WINDOW_*_STAT%02d
+   and the SYSTEM menu parts S_SCREEN (window/fullscreen), S_NS_MODE (4:3
+   list) and S_WS_MODE (16:9 list) */
+static int g_set_screen_full = 0;   /* 0 = window, 1 = fullscreen */
+static int g_set_screen_group = 1;  /* 0 = normal 4:3, 1 = wide 16:9 */
+typedef struct { int w, h; } WinRes;
+#define MAX_WIN_RES 8
+static WinRes g_nres[MAX_WIN_RES], g_wres[MAX_WIN_RES];
+static int g_nres_n, g_wres_n;
+static int g_set_mes_confirm[8] = {1,1,1,1,1,1,1,1};
+static int g_set_sound_volume[4] = {55,90,80,80};
+static int g_set_ecstasy[2] = {1,4};
+static Uint64 g_auto_delay = 1200;
+static int g_want_title = 0;
+
+/* ---------- [MAPMENU] top mode-menu bar ----------
+   Config section [MAPMENU]: MMB_WIDTH / MMB_HEIGHT and
+   MMB_<ACTION>=enable,x,y,src_x,src_y,w,h.  Assets (Agrd.pac):
+     sys_mode_menu_base   1280x48 translucent black bar (alpha 179)
+     sys_mode_menu_button 3 stacked button rows (src_y + state*h):
+                          state 0 = dim (normal), 1 = bright (hover), 2 = pressed
+   Verified against the real title capture: hovering the top edge of the title
+   screen shows only SYSTEM / TITLE / EXIT (x = 543 / 649 / 793, y = 8). */
+typedef struct { char action[24]; int x, y, sx, sy, w, h; } MapMenuBtn;
+static MapMenuBtn g_mmb_btns[16];
+static int g_mmb_n;
+static int g_mmb_w = 1280, g_mmb_h = 48;
+static int g_mmb_press = -1;
+static int g_mmb_visible;
+
+static int mapmenu_is_title_action(const char *a) {
+    return strcasecmp(a, "SYSTEM") == 0 || strcasecmp(a, "TITLE") == 0 ||
+           strcasecmp(a, "EXIT") == 0;
+}
+
+static void load_mapmenu_cfg(void) {
+    g_mmb_n = 0;
+    g_mmb_w = cfg_int("MAPMENU", "MMB_WIDTH", 1280);
+    g_mmb_h = cfg_int("MAPMENU", "MMB_HEIGHT", 48);
+    if (g_mmb_h < 1) g_mmb_h = 48;
+    int n = cfg_count("MAPMENU");
+    for (int i = 0; i < n && g_mmb_n < 16; i++) {
+        const char *k = cfg_key_at("MAPMENU", i);
+        const char *v = cfg_val_at("MAPMENU", i);
+        if (!k || !v || strncmp(k, "MMB_", 4) != 0) continue;
+        int f[8] = {0};
+        if (sscanf(v, "%d,%d,%d,%d,%d,%d,%d", &f[0], &f[1], &f[2], &f[3],
+                   &f[4], &f[5], &f[6]) != 7) continue;
+        if (!f[0] || f[5] <= 0 || f[6] <= 0) continue;
+        MapMenuBtn *b = &g_mmb_btns[g_mmb_n++];
+        memset(b, 0, sizeof(*b));
+        snprintf(b->action, sizeof(b->action), "%s", k + 4);
+        b->x = f[1]; b->y = f[2]; b->sx = f[3]; b->sy = f[4];
+        b->w = f[5]; b->h = f[6];
+    }
+}
+
+/* Title screen = the "start" script's EV_MENU (START/LOAD/EXTRA/QUIT).
+   The title screen has NO right side menu and NO bottom toolbar in the
+   original (verified against Lutris captures); only the top [MAPMENU] bar. */
+static int title_menu_state(const Event *ev, int have) {
+    if (!have || !ev || ev->type != EV_MENU) return 0;
+    const char *sc = vm_cur_script();
+    return sc && strcasecmp(sc, "start") == 0;
+}
+
+/* the bar belongs to the title screen menu (script "start", EV_MENU) and
+   appears while the pointer is in the top MMB_HEIGHT strip */
+static int mapmenu_title_active(const Event *ev, int have) {
+    if (!title_menu_state(ev, have)) return 0;
+    if (g_sl_open || g_sys_open || g_log_open || g_text_hidden) return 0;
+    return 1;
+}
+
+static int mapmenu_hit(float mx, float my) {
+    for (int i = 0; i < g_mmb_n; i++) {
+        MapMenuBtn *b = &g_mmb_btns[i];
+        if (!mapmenu_is_title_action(b->action)) continue;
+        if (mx >= (float)b->x && mx <= (float)(b->x + b->w) &&
+            my >= (float)b->y && my <= (float)(b->y + b->h))
+            return i;
+    }
+    return -1;
+}
+
+static void mapmenu_activate(const char *a) {
+    if (strcasecmp(a, "SYSTEM") == 0) {
+        g_sys_open = 1;
+        g_sys_page = 1;
+    } else if (strcasecmp(a, "TITLE") == 0) {
+        g_want_title = 1;
+    } else if (strcasecmp(a, "EXIT") == 0) {
+        g_want_exit = 1;
+    }
+    if (getenv("SIM_TRACE")) fprintf(stderr, "[mapmenu] click %s\n", a);
+}
+
+static void draw_map_menu_bar(void) {
+    if (!g_mmb_visible) return;
+    UiTex *base = ui_tex_get(g_ren, "sys_mode_menu_base", 0);
+    if (base && base->tex)
+        ui_draw_scaled(base, (float)base->px, (float)base->pt,
+                       (float)base->w, (float)base->h);
+    UiTex *sheet = ui_tex_get(g_ren, "sys_mode_menu_button", 0);
+    if (!sheet || !sheet->tex) return;
+    int hit = mapmenu_hit(g_mouse_x, g_mouse_y);
+    for (int i = 0; i < g_mmb_n; i++) {
+        MapMenuBtn *b = &g_mmb_btns[i];
+        if (!mapmenu_is_title_action(b->action)) continue;
+        int st = (i == hit) ? ((g_mouse_down && g_mmb_press == i) ? 2 : 1) : 0;
+        float sy = (float)b->sy + (float)(st * b->h);
+        if (sy + (float)b->h > (float)sheet->h) sy = (float)b->sy;
+        ui_draw_crop(sheet, (float)b->sx, sy, (float)b->w, (float)b->h,
+                     (float)b->x, (float)b->y, (float)b->w, (float)b->h);
+    }
+}
+
+static void parse_int_list(const char *s, int *out, int n, int def) {
+    for (int i = 0; i < n; i++) out[i] = def;
+    if (!s) return;
+    const char *p = s;
+    for (int i = 0; i < n && *p; i++) {
+        out[i] = atoi(p);
+        const char *c = strchr(p, ',');
+        if (!c) break;
+        p = c + 1;
+    }
+}
+
+static void settings_recalc_auto(void) {
+    int sp = g_set_autospeed;
+    if (sp < 1) sp = 1;
+    if (sp > 10) sp = 10;
+    g_auto_delay = (Uint64)(2400 - sp * 200);
+    if (getenv("SIM_AUTO_MS")) g_auto_delay = (Uint64)atoi(getenv("SIM_AUTO_MS"));
+}
+
+static int parse_res_pair(const char *s, int *w, int *h) {
+    if (!s || !*s) return 0;
+    int a = 0, b = 0;
+    if (sscanf(s, "%d,%d", &a, &b) != 2) return 0;
+    if (a <= 0 || b <= 0) return 0;
+    *w = a; *h = b;
+    return 1;
+}
+
+/* Read supported window resolutions from [GAMESYSTEM]:
+   DEF_WINDOW_N_STAT00.. = 4:3 (normal) list, DEF_WINDOW_W_STAT00.. = 16:9
+   (wide) list, with DEF_WINDOW_N_DEF_STAT / DEF_WINDOW_W_DEF_STAT as the
+   fallback resolution when a list is absent.  Nothing is hardcoded. */
+static void display_cfg_load(void) {
+    g_nres_n = 0; g_wres_n = 0;
+    int defw = cfg_int("GAMESYSTEM", "DEF_WINDOW_WIDTH", WIN_W);
+    int defh = cfg_int("GAMESYSTEM", "DEF_WINDOW_HEIGHT", WIN_H);
+    char key[48];
+    for (int i = 0; i < MAX_WIN_RES; i++) {
+        snprintf(key, sizeof(key), "DEF_WINDOW_N_STAT%02d", i);
+        int w, h;
+        if (parse_res_pair(cfg_get("GAMESYSTEM", key), &w, &h) && g_nres_n < MAX_WIN_RES)
+            g_nres[g_nres_n++] = (WinRes){ w, h };
+    }
+    if (!g_nres_n) {
+        int w, h;
+        if (!parse_res_pair(cfg_get("GAMESYSTEM", "DEF_WINDOW_N_DEF_STAT"), &w, &h)) { w = defw; h = defh; }
+        g_nres[g_nres_n++] = (WinRes){ w, h };
+    }
+    for (int i = 0; i < MAX_WIN_RES; i++) {
+        snprintf(key, sizeof(key), "DEF_WINDOW_W_STAT%02d", i);
+        int w, h;
+        if (parse_res_pair(cfg_get("GAMESYSTEM", key), &w, &h) && g_wres_n < MAX_WIN_RES)
+            g_wres[g_wres_n++] = (WinRes){ w, h };
+    }
+    if (!g_wres_n) {
+        int w, h;
+        if (!parse_res_pair(cfg_get("GAMESYSTEM", "DEF_WINDOW_W_DEF_STAT"), &w, &h)) { w = defw; h = defh; }
+        g_wres[g_wres_n++] = (WinRes){ w, h };
+    }
+    if (getenv("SIM_TRACE")) {
+        fprintf(stderr, "[display] N modes=%d", g_nres_n);
+        for (int i = 0; i < g_nres_n; i++) fprintf(stderr, " %dx%d", g_nres[i].w, g_nres[i].h);
+        fprintf(stderr, " | W modes=%d", g_wres_n);
+        for (int i = 0; i < g_wres_n; i++) fprintf(stderr, " %dx%d", g_wres[i].w, g_wres[i].h);
+        fprintf(stderr, "\n");
+    }
+}
+
+static void display_current_res(int *w, int *h) {
+    if (g_set_screen_group == 0 && g_nres_n > 0) {
+        int i = g_set_nsmode;
+        if (i < 0) i = 0;
+        if (i >= g_nres_n) i = g_nres_n - 1;
+        *w = g_nres[i].w; *h = g_nres[i].h;
+    } else if (g_wres_n > 0) {
+        int i = g_set_wsmode;
+        if (i < 0) i = 0;
+        if (i >= g_wres_n) i = g_wres_n - 1;
+        *w = g_wres[i].w; *h = g_wres[i].h;
+    } else {
+        *w = WIN_W; *h = WIN_H;
+    }
+}
+
+/* Apply the current window/fullscreen + resolution setting to SDL.  Drawing
+   keeps using the 1280x720 logical canvas; SDL letterboxes/scales it to the
+   actual window size. */
+static void display_apply(void) {
+    if (!g_win || !g_ren) return;
+    int w = WIN_W, h = WIN_H;
+    display_current_res(&w, &h);
+    SDL_SetRenderLogicalPresentation(g_ren, WIN_W, WIN_H, SDL_LOGICAL_PRESENTATION_LETTERBOX);
+    if (g_set_screen_full) {
+        SDL_SetWindowFullscreen(g_win, true);
+    } else {
+        SDL_SetWindowFullscreen(g_win, false);
+        SDL_SetWindowSize(g_win, w, h);
+        SDL_SetWindowPosition(g_win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    }
+    SDL_SyncWindow(g_win);
+    if (getenv("SIM_TRACE")) {
+        int ww = 0, wh = 0, ow = 0, oh = 0;
+        SDL_GetWindowSize(g_win, &ww, &wh);
+        SDL_GetCurrentRenderOutputSize(g_ren, &ow, &oh);
+        fprintf(stderr, "[display] mode=%s group=%s idx=%d res=%dx%d fullscreen=%d window=%dx%d output=%dx%d\n",
+                g_set_screen_full ? "fullscreen" : "window",
+                g_set_screen_group == 0 ? "normal" : "wide",
+                g_set_screen_group == 0 ? g_set_nsmode : g_set_wsmode,
+                w, h, g_set_screen_full, ww, wh, ow, oh);
+    }
+}
+
+static void settings_defaults(void) {
+    display_cfg_load();
+    /* WINDOW_MODE=<group>,<index>: 0 = 4:3 normal list, 1 = 16:9 wide list
+       (same byte fields the exe loads into [5a6baf]/[5a6bb0]); when
+       WINDOW_WIDE_MODE is 0 the wide group is not selected. */
+    int wgrp = 0, widx = 0;
+    if (cfg_int("GAMESYSTEM", "WINDOW_WIDE_MODE", 1)) {
+        const char *wm = cfg_get("GAMESYSTEM", "WINDOW_MODE");
+        if (wm) {
+            int a = 0, b = 0;
+            if (sscanf(wm, "%d,%d", &a, &b) >= 1) { wgrp = a ? 1 : 0; widx = b; }
+            else if (sscanf(wm, "%d", &a) == 1) { wgrp = a ? 1 : 0; }
+        } else {
+            wgrp = 1;
+        }
+    }
+    g_set_screen_group = wgrp;
+    g_set_screen_full = 0;
+    g_set_nsmode = 0; g_set_wsmode = 0;
+    if (wgrp == 0) g_set_nsmode = widx; else g_set_wsmode = widx;
+    g_set_textspeed = cfg_int("SYSTEM", "SYS_DEF_TEXTSPEED", 6);
+    g_set_autospeed = cfg_int("SYSTEM", "SYS_DEF_AUTOSPEED", 6);
+    g_set_skip = cfg_int("SYSTEM", "SYS_DEF_SKIP", 0);
+    g_set_sskip = cfg_int("SYSTEM", "SYS_DEF_S_SKIP", 0);
+    g_set_eskip = cfg_int("SYSTEM", "SYS_DEF_E_SKIP", 0);
+    g_set_hskip = cfg_int("SYSTEM", "SYS_DEF_H_SKIP", 0);
+    g_set_vskip = cfg_int("SYSTEM", "SYS_DEF_V_SKIP", 0);
+    g_set_auto_voice_cut = cfg_int("SYSTEM", "SYS_DEF_AUTO_VOICE_CUT", 1);
+    g_set_read_color = cfg_int("SYSTEM", "SYS_DEF_READ_TEXT_COLOR", 1);
+    g_set_vulgar = cfg_int("SYSTEM", "SYS_DEF_VULGAR_WORD", 0);
+    g_set_rclick = cfg_int("SYSTEM", "SYS_DEF_R_CLICK", 1);
+    g_set_bwheel = cfg_int("SYSTEM", "SYS_DEF_BWHEEL", 1);
+    g_set_graphic = cfg_int("SYSTEM", "SYS_DEF_GRAPHIC", 1);
+    g_set_window_base_draw = cfg_int("SYSTEM", "SYS_DEF_WINDOW_BASE_DRAW", 1);
+    parse_int_list(cfg_get("SYSTEM", "SYS_DEF_MES_CONFIRM"), g_set_mes_confirm, 8, 1);
+    parse_int_list(cfg_get("SYSTEM", "SYS_DEF_SOUND_VOLUME"), g_set_sound_volume, 4, 80);
+    parse_int_list(cfg_get("SYSTEM", "SYS_DEF_ECSTASY_NAVIGATION"), g_set_ecstasy, 2, 1);
+    const char *vv = cfg_get("SYSTEM", "SYS_DEF_WINDOW_STAT");
+    if (vv) g_set_window_stat = (int)strtoul(vv, NULL, 16);
+    settings_recalc_auto();
+}
+
+/* user overrides persisted next to the save files: <save_dir>/system.cfg */
+static void settings_save(void) {
+    char path[720];
+    snprintf(path, sizeof(path), "%ssystem.cfg", g_save_dir);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "TEXTSPEED=%d\nAUTOSPEED=%d\nSKIP=%d\nH_SKIP=%d\nS_SKIP=%d\nV_SKIP=%d\nE_SKIP=%d\n",
+            g_set_textspeed, g_set_autospeed, g_set_skip, g_set_hskip, g_set_sskip, g_set_vskip, g_set_eskip);
+    fprintf(f, "AUTO_VOICE_CUT=%d\nREAD_TEXT_COLOR=%d\nVULGAR=%d\nR_CLICK=%d\nBWHEEL=%d\n",
+            g_set_auto_voice_cut, g_set_read_color, g_set_vulgar, g_set_rclick, g_set_bwheel);
+    fprintf(f, "GRAPHIC=%d\nWINDOW_STAT=%d\nWINDOW_BASE_DRAW=%d\nNS_MODE=%d\nWS_MODE=%d\n",
+            g_set_graphic, g_set_window_stat, g_set_window_base_draw, g_set_nsmode, g_set_wsmode);
+    fprintf(f, "SCREEN_FULL=%d\nSCREEN_GROUP=%d\n", g_set_screen_full, g_set_screen_group);
+    fprintf(f, "MES_CONFIRM=%d,%d,%d,%d,%d,%d,%d,%d\n", g_set_mes_confirm[0], g_set_mes_confirm[1],
+            g_set_mes_confirm[2], g_set_mes_confirm[3], g_set_mes_confirm[4], g_set_mes_confirm[5],
+            g_set_mes_confirm[6], g_set_mes_confirm[7]);
+    fprintf(f, "SOUND_VOLUME=%d,%d,%d,%d\n", g_set_sound_volume[0], g_set_sound_volume[1],
+            g_set_sound_volume[2], g_set_sound_volume[3]);
+    fclose(f);
+}
+
+static void settings_load(void) {
+    settings_defaults();
+    char path[720];
+    snprintf(path, sizeof(path), "%ssystem.cfg", g_save_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *v = eq + 1;
+        size_t vl = strlen(v);
+        while (vl > 0 && (v[vl-1] == '\n' || v[vl-1] == '\r')) v[--vl] = 0;
+        if (!strcmp(line, "TEXTSPEED")) g_set_textspeed = atoi(v);
+        else if (!strcmp(line, "AUTOSPEED")) g_set_autospeed = atoi(v);
+        else if (!strcmp(line, "SKIP")) g_set_skip = atoi(v);
+        else if (!strcmp(line, "H_SKIP")) g_set_hskip = atoi(v);
+        else if (!strcmp(line, "S_SKIP")) g_set_sskip = atoi(v);
+        else if (!strcmp(line, "V_SKIP")) g_set_vskip = atoi(v);
+        else if (!strcmp(line, "E_SKIP")) g_set_eskip = atoi(v);
+        else if (!strcmp(line, "AUTO_VOICE_CUT")) g_set_auto_voice_cut = atoi(v);
+        else if (!strcmp(line, "READ_TEXT_COLOR")) g_set_read_color = atoi(v);
+        else if (!strcmp(line, "VULGAR")) g_set_vulgar = atoi(v);
+        else if (!strcmp(line, "R_CLICK")) g_set_rclick = atoi(v);
+        else if (!strcmp(line, "BWHEEL")) g_set_bwheel = atoi(v);
+        else if (!strcmp(line, "GRAPHIC")) g_set_graphic = atoi(v);
+        else if (!strcmp(line, "WINDOW_STAT")) g_set_window_stat = atoi(v);
+        else if (!strcmp(line, "WINDOW_BASE_DRAW")) g_set_window_base_draw = atoi(v);
+        else if (!strcmp(line, "NS_MODE")) g_set_nsmode = atoi(v);
+        else if (!strcmp(line, "WS_MODE")) g_set_wsmode = atoi(v);
+        else if (!strcmp(line, "SCREEN_FULL")) g_set_screen_full = atoi(v) ? 1 : 0;
+        else if (!strcmp(line, "SCREEN_GROUP")) g_set_screen_group = atoi(v) ? 1 : 0;
+        else if (!strcmp(line, "MES_CONFIRM")) parse_int_list(v, g_set_mes_confirm, 8, 1);
+        else if (!strcmp(line, "SOUND_VOLUME")) parse_int_list(v, g_set_sound_volume, 4, 80);
+    }
+    fclose(f);
+    settings_recalc_auto();
+}
+
+static void load_system_cfg(void) {
+    g_sys_max = cfg_int("SYSTEM", "SYSTEM_PAGE_MAX", 5);
+    if (g_sys_max < 1) g_sys_max = 1;
+    const char *env = getenv("SIM_SYS");
+    if (env && *env) {
+        g_sys_open = 1;
+        g_sys_page = atoi(env);
+        if (g_sys_page < 1) g_sys_page = 1;
+        if (g_sys_page > g_sys_max) g_sys_page = g_sys_max;
+    }
+}
+
+static int setting_slider_get(const char *part) {
+    if (!strcmp(part, "S_WINDOW_STAT")) return g_set_window_stat;
+    if (!strcmp(part, "S_SOUND_VOLUME")) return g_set_sound_volume[0];
+    if (!strcmp(part, "S_VP_SOUND_DOWN_VOLUME")) return g_set_sound_volume[2];
+    if (!strcmp(part, "S_ECSTASY_NAVI_COUNT")) return g_set_ecstasy[1];
+    if (!strcmp(part, "S_TEST_SLIDE")) return 50;
+    return 0;
+}
+
+static void setting_slider_set(const char *part, int val) {
+    if (val < 0) val = 0;
+    if (val > 100) val = 100;
+    if (!strcmp(part, "S_WINDOW_STAT")) g_set_window_stat = val * 255 / 100;
+    else if (!strcmp(part, "S_SOUND_VOLUME")) {
+        g_set_sound_volume[0] = val;
+        audio_on_sound(SND_VOLUME, NULL, val * 100);
+    } else if (!strcmp(part, "S_VP_SOUND_DOWN_VOLUME")) g_set_sound_volume[2] = val;
+    else if (!strcmp(part, "S_ECSTASY_NAVI_COUNT")) g_set_ecstasy[1] = val;
+}
+
+static void setting_bool_ptr(const char *part, int **ptr) {
+    *ptr = NULL;
+    if (!strcmp(part, "S_SKIP")) *ptr = &g_set_skip;
+    else if (!strcmp(part, "S_SKIP_H_STOP")) *ptr = &g_set_hskip;
+    else if (!strcmp(part, "S_SKIP_S_STOP")) *ptr = &g_set_sskip;
+    else if (!strcmp(part, "S_SKIP_V_STOP")) *ptr = &g_set_vskip;
+    else if (!strcmp(part, "S_SKIP_E_STOP")) *ptr = &g_set_eskip;
+    else if (!strcmp(part, "S_AUTO_VOICE_CUT")) *ptr = &g_set_auto_voice_cut;
+    else if (!strcmp(part, "S_READ_TEXT_COLOR")) *ptr = &g_set_read_color;
+    else if (!strcmp(part, "S_VULGAR_WORD")) *ptr = &g_set_vulgar;
+    else if (!strcmp(part, "S_RCLICK")) *ptr = &g_set_rclick;
+    else if (!strcmp(part, "S_BWHEEL")) *ptr = &g_set_bwheel;
+    else if (!strcmp(part, "S_GRAPHIC")) *ptr = &g_set_graphic;
+    else if (!strcmp(part, "S_WINDOW_BASE_DRAW")) *ptr = &g_set_window_base_draw;
+}
+
+static void system_activate(const SysHit *h) {
+    const char *p = h->part;
+    if (!strcmp(p, "S_PAGE")) {
+        g_sys_page = h->idx + 1;
+        if (g_sys_page < 1) g_sys_page = 1;
+        if (g_sys_page > g_sys_max) g_sys_page = g_sys_max;
+        return;
+    }
+    if (!strcmp(p, "S_GAME")) { g_sys_open = 0; return; }
+    if (!strcmp(p, "S_TITLE")) {
+        g_sys_open = 0;
+        g_want_title = 1;
+        return;
+    }
+    if (!strcmp(p, "S_TEXTSPEED")) {
+        g_set_textspeed = h->idx + 1;
+    } else if (!strcmp(p, "S_AUTOSPEED")) {
+        g_set_autospeed = h->idx + 1;
+        settings_recalc_auto();
+    } else if (!strcmp(p, "S_FONT_SELECT")) {
+        g_set_font = (g_set_font + 1) & 1;
+    } else if (!strcmp(p, "S_SCREEN")) {
+        /* 0 = ウィンドウ, 1 = フルスクリーン (S_SCREEN source buttons) */
+        g_set_screen_full = h->idx ? 1 : 0;
+        display_apply();
+    } else if (!strcmp(p, "S_NS_MODE")) {
+        /* exe 0x457400: resolution clicks are ignored while fullscreen */
+        if (g_set_screen_full) { push_toast("fullscreen: exit to change resolution"); return; }
+        g_set_nsmode = h->idx;
+        g_set_screen_group = 0;
+        display_apply();
+    } else if (!strcmp(p, "S_WS_MODE")) {
+        if (g_set_screen_full) { push_toast("fullscreen: exit to change resolution"); return; }
+        g_set_wsmode = h->idx;
+        g_set_screen_group = 1;
+        display_apply();
+    } else if (!strcmp(p, "S_MES_CONFIRM")) {
+        int k = h->idx & 7;
+        g_set_mes_confirm[k] = !g_set_mes_confirm[k];
+    } else {
+        int *bp = NULL;
+        setting_bool_ptr(p, &bp);
+        if (bp) {
+            /* 2-button group: first option = ON, second = OFF */
+            *bp = (h->idx == 0) ? 1 : 0;
+        } else {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "%s = %d", p, h->idx);
+            push_toast(msg);
+            return;
+        }
+    }
+    settings_save();
+    char msg[128];
+    snprintf(msg, sizeof(msg), "%s updated", p);
+    push_toast(msg);
+    if (getenv("SIM_TRACE")) fprintf(stderr, "[system] click %s idx=%d\\n", p, h->idx);
+}
+
+static void system_click(float mx, float my) {
+    for (int i = g_sys_hit_n - 1; i >= 0; i--) {
+        SysHit *h = &g_sys_hits[i];
+        if (mx >= h->x && mx <= h->x + h->w && my >= h->y && my <= h->y + h->h) {
+            if (strncmp(h->part, "SLIDE:", 6) == 0) {
+                int val = (int)((mx - h->x) * 100.0f / (float)(h->w > 0 ? h->w : 1));
+                setting_slider_set(h->part + 6, val);
+                settings_save();
+            } else {
+                system_activate(h);
+            }
+            return;
+        }
+    }
+}
+
+static void draw_system_screen(void) {
+    char nm[64];
+    snprintf(nm, sizeof(nm), "sys_system_base_%02d", g_sys_page);
+    UiTex *base = ui_tex_get(g_ren, nm, 0);
+    if (base && base->tex)
+        ui_draw_scaled(base, (float)base->px, (float)base->pt,
+                       (float)base->w, (float)base->h);
+    g_sys_hit_n = 0;
+
+    UiTex *btn = ui_tex_get(g_ren, "sys_system_button_01", 0);
+    if (getenv("SIM_TRACE")) fprintf(stderr, "[system] btn=%p tex=%p w=%d h=%d\n", (void*)btn, btn ? (void*)btn->tex : NULL, btn ? btn->w : 0, btn ? btn->h : 0);
+    if (!btn || !btn->tex) return;
+    int n = cfg_count("SYSTEM");
+    if (getenv("SIM_TRACE")) {
+        fprintf(stderr, "[system] section entries=%d page=%d max=%d\n", n, g_sys_page, g_sys_max);
+        for (int z = 0; z < n && z < 4; z++)
+            fprintf(stderr, "[system] e%d key=%s val=%s\n", z, cfg_key_at("SYSTEM", z), cfg_val_at("SYSTEM", z));
+    }
+    for (int i = 0; i < n; i++) {
+        const char *key = cfg_key_at("SYSTEM", i);
+        const char *val = cfg_val_at("SYSTEM", i);
+        if (!key || !val || strncmp(key, "SYSTEM_PARTS_", 13) != 0) continue;
+        const char *suf = key + 13;
+        int pg = (suf[0] - '0') * 10 + (suf[1] - '0');
+        if (pg != 99 && pg != g_sys_page) continue;
+        char tmp[400];
+        snprintf(tmp, sizeof(tmp), "%s", val);
+        char f[24][64];
+        int nf = csv_split(tmp, f, 24);
+        if (nf < 8) continue;
+        const char *kind = f[2];
+        const char *part = f[1];
+        int v[24];
+        for (int j = 0; j < 24; j++) {
+            int idx = 3 + j;
+            if (idx < nf && f[idx][0] && strcmp(f[idx], "-") != 0)
+                v[j] = atoi(f[idx]);
+            else
+                v[j] = 0;
+        }
+        int x = v[0], y = v[1], a = v[2], b = v[3], w = v[4], h = v[5];
+        if (strcmp(kind, "SW_GROUP") == 0) {
+            int cnt = v[6];
+            if (cnt <= 0) cnt = 1;
+            if (cnt > 24) cnt = 24;
+            int dx = v[9], dy = v[10], sdx = v[11], sdy = v[12];
+            if (w <= 0 || h <= 0) continue;
+            for (int k = 0; k < cnt; k++) {
+                int sx = a + k * sdx, sy = b + k * sdy;
+                int ddx = x + k * dx, ddy = y + k * dy;
+                if (ddx + w > 0 && ddy + h > 0 && ddx < WIN_W && ddy < WIN_H) {
+                    int hov = g_mouse_x >= (float)ddx && g_mouse_x <= (float)(ddx + w) &&
+                              g_mouse_y >= (float)ddy && g_mouse_y <= (float)(ddy + h);
+                    int st = hov ? (g_mouse_down ? 2 : 1) : 0;
+                    int sy2 = sy + st * h;
+                    if (sy + h > btn->h) sy2 = sy;
+                    if (sx >= 0 && sy >= 0 && sx + w <= btn->w && sy + h <= btn->h)
+                        ui_draw_crop(btn, (float)sx, (float)sy2, (float)w, (float)h,
+                                     (float)ddx, (float)ddy, (float)w, (float)h);
+                    if (g_sys_hit_n < 128) {
+                        SysHit *hh = &g_sys_hits[g_sys_hit_n++];
+                        hh->x = ddx; hh->y = ddy; hh->w = w; hh->h = h;
+                        hh->page = g_sys_page; hh->idx = k; hh->count = cnt;
+                        snprintf(hh->part, sizeof(hh->part), "%s", part);
+                    }
+                }
+            }
+        } else if (strcmp(kind, "SW_ONE") == 0) {
+            if (w <= 0 || h <= 0) continue;
+            if (x + w > 0 && y + h > 0 && x < WIN_W && y < WIN_H) {
+                int hov = g_mouse_x >= (float)x && g_mouse_x <= (float)(x + w) &&
+                          g_mouse_y >= (float)y && g_mouse_y <= (float)(y + h);
+                int st = hov ? (g_mouse_down ? 2 : 1) : 0;
+                int b2 = b + st * h;
+                if (b + h > btn->h) b2 = b;
+                if (a >= 0 && b >= 0 && a + w <= btn->w && b + h <= btn->h)
+                    ui_draw_crop(btn, (float)a, (float)b2, (float)w, (float)h,
+                                 (float)x, (float)y, (float)w, (float)h);
+                if (g_sys_hit_n < 128) {
+                    SysHit *hh = &g_sys_hits[g_sys_hit_n++];
+                    hh->x = x; hh->y = y; hh->w = w; hh->h = h;
+                    hh->page = g_sys_page; hh->idx = 0; hh->count = 1;
+                    snprintf(hh->part, sizeof(hh->part), "%s", part);
+                }
+            }
+        } else if (strcmp(kind, "SW_SLIDE") == 0) {
+            int len = v[15] > 0 ? v[15] : 300;
+            int val = setting_slider_get(part);
+            if (val < 0) val = 0;
+            if (val > 100) val = 100;
+            int kx = x + (len - w) * val / 100;
+            if (w > 0 && h > 0) {
+                int hov = g_mouse_x >= (float)x && g_mouse_x <= (float)(x + len) &&
+                          g_mouse_y >= (float)y && g_mouse_y <= (float)(y + h);
+                int st = hov ? (g_mouse_down ? 2 : 1) : 0;
+                int b2 = b + st * h;
+                if (b + h > btn->h) b2 = b;
+                if (a >= 0 && b >= 0 && a + w <= btn->w && b + h <= btn->h)
+                    ui_draw_crop(btn, (float)a, (float)b2, (float)w, (float)h,
+                                 (float)kx, (float)y, (float)w, (float)h);
+                if (g_sys_hit_n < 128) {
+                    SysHit *hh = &g_sys_hits[g_sys_hit_n++];
+                    hh->x = x; hh->y = y; hh->w = len; hh->h = h;
+                    hh->page = g_sys_page; hh->idx = 0; hh->count = 0;
+                    snprintf(hh->part, sizeof(hh->part), "SLIDE:%s", part);
+                }
+            }
+        }
+    }
+}
+
+/* [MENU] TWB_* entries: enable,x,y,src_x,src_y,w,h (stored for callers/debug) */
+typedef struct { int enable, x, y, sx, sy, w, h; } MenuBtn;
+static MenuBtn g_menu_btns[32];
+static int g_menu_n;
+
+static void load_menu_cfg(void) {
+    g_menu_n = 0;
+    int n = cfg_count("MENU");
+    for (int i = 0; i < n && g_menu_n < 32; i++) {
+        const char *key = cfg_key_at("MENU", i);
+        const char *val = cfg_val_at("MENU", i);
+        if (!key || !val || strncmp(key, "TWB_", 4) != 0) continue;
+        int f[7];
+        if (sscanf(val, "%d,%d,%d,%d,%d,%d,%d", &f[0], &f[1], &f[2], &f[3], &f[4], &f[5], &f[6]) != 7)
+            continue;
+        MenuBtn *m = &g_menu_btns[g_menu_n++];
+        m->enable = f[0]; m->x = f[1]; m->y = f[2];
+        m->sx = f[3]; m->sy = f[4]; m->w = f[5]; m->h = f[6];
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* engine save slots: quick save/load (slot 999), config-driven buttons */
+/* ------------------------------------------------------------------ */
+#define SAVE_MAGIC 0x56534b4du /* "MKSV" */
+#define SAVE_VERSION 5u
+#define QUICK_SLOT 999
+
+static char g_pac_dir[600];
+
+static int bg_file_layers(const char *name, char layers[4][64]) {
+    if (!name || strncmp(name, "fm_", 3) != 0) return 0;
+    return ui_file_layers(name, layers);
+}
+
+static int bg_filter_tint(void) {
+    return (vm_bg_mode() & 0x100) ? 2 : 0; /* sepia flashback variant */
+}
+
+static int bg_available(const char *name, int tint) {
+    if (!name || !name[0]) return 0;
+    if (tint == 0) {
+        UiTex *ct = capture_lookup(name);
+        if (ct && ct->tex) return 1;
+    }
+    char layers[4][64];
+    int nl = bg_file_layers(name, layers);
+    if (nl > 0) {
+        for (int i = 0; i < nl; i++) {
+            UiTex *t = ui_tex_get(g_ren, layers[i], tint);
+            if (t && t->tex) return 1;
+        }
+        return 0;
+    }
+    UiTex *t = ui_tex_get(g_ren, name, tint);
+    return t && t->tex;
+}
+
+static void draw_bg_named(int kind, const char *name, UiTex *tex, float alpha) {
+    if (alpha <= 0.0f) return;
+    if (alpha > 1.0f) alpha = 1.0f;
+    Uint8 a = (Uint8)(alpha * 255.0f);
+    if (kind == 1) {
+        char layers[4][64];
+        int nl = bg_file_layers(name, layers);
+        if (nl > 0) {
+            int tint = bg_filter_tint();
+            for (int i = 0; i < nl; i++) {
+                UiTex *lt = ui_tex_get(g_ren, layers[i], tint);
+                if (!lt || !lt->tex) continue;
+                float sx = lt->cw > 0 ? (float)WIN_W / (float)lt->cw : 1.0f;
+                float sy = lt->ch > 0 ? (float)WIN_H / (float)lt->ch : 1.0f;
+                SDL_SetTextureAlphaMod(lt->tex, a);
+                ui_draw_scaled(lt, (float)lt->px * sx, (float)lt->pt * sy,
+                               (float)lt->w * sx, (float)lt->h * sy);
+                SDL_SetTextureAlphaMod(lt->tex, 255);
+            }
+        } else {
+            if (!tex || !tex->tex) tex = capture_lookup(name);
+            if (tex && tex->tex) {
+                SDL_SetTextureAlphaMod(tex->tex, a);
+                ui_draw_scaled(tex, 0, 0, WIN_W, WIN_H);
+                SDL_SetTextureAlphaMod(tex->tex, 255);
+            }
+        }
+    } else if (kind == 2) {
+        SDL_SetRenderDrawColor(g_ren, 0, 0, 0, a);
+        SDL_RenderFillRect(g_ren, &(SDL_FRect){0, 0, WIN_W, WIN_H});
+    } else if (kind == 3) {
+        SDL_SetRenderDrawColor(g_ren, 255, 255, 255, a);
+        SDL_RenderFillRect(g_ren, &(SDL_FRect){0, 0, WIN_W, WIN_H});
+    }
+}
+
+static void draw_bg_layer(int kind, UiTex *tex, float alpha) {
+    draw_bg_named(kind, NULL, tex, alpha);
+}
+
+static void init_save_dir(const char *pac) {
+    const char *e = getenv("SIM_SAVE_DIR");
+    if (e && *e) {
+        size_t n = strlen(e);
+        snprintf(g_save_dir, sizeof(g_save_dir), "%s%s", e, (n && e[n - 1] == '/') ? "" : "/");
+        return;
+    }
+    snprintf(g_pac_dir, sizeof(g_pac_dir), "%s", pac ? pac : "");
+    char *sl = strrchr(g_pac_dir, '/');
+    if (sl) sl[1] = 0; else g_pac_dir[0] = 0;
+    snprintf(g_save_dir, sizeof(g_save_dir), "%ssave/", g_pac_dir);
+}
+
+static void slot_paths(int slot, char *dat, size_t dn, char *bmp, size_t bn) {
+    if (dat && dn) snprintf(dat, dn, "%ssavedata.%03d", g_save_dir, slot);
+    if (bmp && bn) snprintf(bmp, bn, "%ssavedata%03d.bmp", g_save_dir, slot);
+}
+
+static int wr_u32f(FILE *f, uint32_t v) {
+    unsigned char b[4] = { (unsigned char)v, (unsigned char)(v >> 8),
+                           (unsigned char)(v >> 16), (unsigned char)(v >> 24) };
+    return fwrite(b, 1, 4, f) == 4;
+}
+static int rd_u32f(FILE *f, uint32_t *v) {
+    unsigned char b[4];
+    if (fread(b, 1, 4, f) != 4) return 0;
+    *v = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    return 1;
+}
+static int wr_strf(FILE *f, const char *s) {
+    uint32_t n = s ? (uint32_t)strlen(s) : 0;
+    if (n > 60000u) n = 60000u;
+    if (!wr_u32f(f, n)) return 0;
+    return n == 0 || fwrite(s, 1, n, f) == n;
+}
+static int rd_strf(FILE *f, char *out, size_t cap) {
+    uint32_t n;
+    if (!rd_u32f(f, &n) || n >= cap) return 0;
+    if (n && fread(out, 1, n, f) != n) return 0;
+    out[n] = 0;
+    return 1;
+}
+
+/* do not clobber a save from another implementation without keeping a copy */
+static void backup_foreign_save(const char *dat) {
+    FILE *f = fopen(dat, "rb");
+    if (!f) return;
+    uint32_t m = 0;
+    int ok = fread(&m, 4, 1, f) == 1;
+    fseek(f, 0, SEEK_END);
+    long total = ftell(f);
+    fclose(f);
+    if (ok && m == SAVE_MAGIC) return;
+    if (total == (long)OFF_SAVE_LEN) return;
+    char bak[720];
+    snprintf(bak, sizeof(bak), "%s.orig", dat);
+    FILE *chk = fopen(bak, "rb");
+    if (chk) { fclose(chk); return; }
+    FILE *in = fopen(dat, "rb");
+    FILE *out = in ? fopen(bak, "wb") : NULL;
+    if (in && out) {
+        char buf[65536];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, n, out);
+    }
+    if (in) fclose(in);
+    if (out) fclose(out);
+}
+
+static void utf8_trunc(char *s, size_t maxbytes) {
+    size_t n = strlen(s);
+    if (n <= maxbytes) return;
+    size_t k = maxbytes;
+    while (k > 0 && ((unsigned char)s[k] & 0xC0) == 0x80) k--;
+    s[k] = 0;
+}
+
+static void save_thumbnail(int slot) {
+    char bmp[720];
+    slot_paths(slot, NULL, 0, bmp, sizeof(bmp));
+    int tw = 128, th = 72;
+    const char *sz = cfg_get("SAVE", "SAVE_THUM_SIZE");
+    if (!sz) sz = cfg_get("LOAD", "SAVE_THUM_SIZE");
+    if (sz) {
+        int a = 0, b = 0;
+        if (sscanf(sz, "%d,%d", &a, &b) == 2 && a > 0 && b > 0) { tw = a; th = b; }
+    }
+    SDL_Surface *src = g_sl_thumbsrc ? g_sl_thumbsrc : SDL_RenderReadPixels(g_ren, NULL);
+    if (!src) return;
+    SDL_Surface *dst = SDL_CreateSurface(tw, th, SDL_PIXELFORMAT_RGB24);
+    if (dst) {
+        SDL_SetSurfaceBlendMode(dst, SDL_BLENDMODE_NONE);
+        SDL_BlitSurfaceScaled(src, NULL, dst, NULL, SDL_SCALEMODE_LINEAR);
+        SDL_SaveBMP(dst, bmp);
+        SDL_DestroySurface(dst);
+    }
+    if (src != g_sl_thumbsrc) SDL_DestroySurface(src);
+}
+
+static void off_systime_now(unsigned char *p) {
+    time_t t = time(NULL);
+    struct tm lt;
+    localtime_r(&t, &lt);
+    int vals[8] = { lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_wday, lt.tm_mday,
+                    lt.tm_hour, lt.tm_min, lt.tm_sec, 0 };
+    for (int i = 0; i < 8; i++) {
+        p[i * 2] = (unsigned char)(vals[i] & 0xff);
+        p[i * 2 + 1] = (unsigned char)((vals[i] >> 8) & 0xff);
+    }
+}
+
+static uint64_t off_time_unix(const unsigned char *p) {
+    int y = p[0] | (p[1] << 8), mo = p[2] | (p[3] << 8);
+    int d = p[6] | (p[7] << 8);
+    int h = p[8] | (p[9] << 8), mi = p[10] | (p[11] << 8);
+    int s = p[12] | (p[13] << 8);
+    struct tm tmv;
+    memset(&tmv, 0, sizeof(tmv));
+    tmv.tm_year = y - 1900; tmv.tm_mon = mo - 1; tmv.tm_mday = d ? d : 1;
+    tmv.tm_hour = h; tmv.tm_min = mi; tmv.tm_sec = s; tmv.tm_isdst = -1;
+    time_t t = mktime(&tmv);
+    return t > 0 ? (uint64_t)t : 0;
+}
+
+static int save_slot(int slot, Event *ev, int have, int sel) {
+    mkdir(g_save_dir, 0777);
+    char dat[720], bmp[720];
+    slot_paths(slot, dat, sizeof(dat), bmp, sizeof(bmp));
+    backup_foreign_save(dat);
+    FILE *f = fopen(dat, "wb");
+    if (!f) { push_toast("Q.save failed"); return 0; }
+    char summary[240] = "";
+    if (ev && ev->type == EV_TEXT) {
+        if (ev->speaker[0]) snprintf(summary, sizeof(summary), "%s: %s", ev->speaker, ev->text);
+        else snprintf(summary, sizeof(summary), "%s", ev->text);
+    } else if (ev && ev->type == EV_CHOICE) {
+        snprintf(summary, sizeof(summary), "%s", ev->nopts > 0 ? ev->opt_text[0] : "");
+    } else if (ev && ev->type == EV_WAIT) {
+        snprintf(summary, sizeof(summary), "%s", vm_cur_script());
+    } else if (ev && ev->type == EV_MENU) {
+        snprintf(summary, sizeof(summary), "TITLE");
+    } else {
+        snprintf(summary, sizeof(summary), "%s", vm_cur_script());
+    }
+    utf8_trunc(summary, 84);
+    unsigned char *buf = malloc(OFF_SAVE_LEN);
+    int ok = 0;
+    if (buf) {
+        memcpy(buf, g_off_tmpl, OFF_SAVE_LEN);
+        off_systime_now(buf);
+        memset(buf + 0x10, 0, 0x180);
+        vm_utf8_to_cp932(summary, (char *)buf + 0x10, 0x180);
+        char bgm[64] = "";
+        snprintf(bgm, sizeof(bgm), "%s", audio_bgm_name());
+        vm_official_fill(buf, OFF_SAVE_LEN, bgm);
+        ok = fwrite(buf, 1, OFF_SAVE_LEN, f) == OFF_SAVE_LEN;
+        free(buf);
+    }
+    if (fclose(f) != 0) ok = 0;
+    if (!ok) { push_toast("Q.save failed"); return 0; }
+    save_thumbnail(slot);
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[save] slot=%d file=%s official=%u bg=%s bgm=%s have=%d ev=%d sum=%s\n",
+                slot, dat, OFF_SAVE_LEN, vm_bg_name(), audio_bgm_name(), have,
+                ev ? (int)ev->type : -1, summary);
+    push_toast("Q.save ok");
+    return 1;
+}
+
+/* returns 0 = none, 1 = recognized save, 2 = foreign/old save */
+static int peek_slot(int slot, char *summary, size_t sn, uint64_t *ts) {
+    char dat[720];
+    slot_paths(slot, dat, sizeof(dat), NULL, 0);
+    FILE *f = fopen(dat, "rb");
+    if (!f) return 0;
+    uint32_t magic = 0, ver = 0;
+    uint64_t t0 = 0;
+    int ok = fread(&magic, 4, 1, f) == 1 && fread(&ver, 4, 1, f) == 1;
+    if (ok && magic == SAVE_MAGIC && ver == SAVE_VERSION) {
+        ok = fread(&t0, 8, 1, f) == 1 && rd_strf(f, summary, sn);
+        fclose(f);
+        if (!ok) return 2;
+        if (ts) *ts = t0;
+        return 1;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    if (sz == (long)OFF_SAVE_LEN) {
+        unsigned char hdr[16], rb[0x180];
+        fseek(f, 0, SEEK_SET);
+        if (fread(hdr, 1, 16, f) != 16) { fclose(f); return 2; }
+        memset(rb, 0, sizeof(rb));
+        size_t rn = fread(rb, 1, sizeof(rb), f);
+        if (summary && sn) {
+            vm_cp932_to_utf8(rb, (int)rn, summary, sn);
+            if (!summary[0]) snprintf(summary, sn, "(official save)");
+        }
+        if (ts) *ts = off_time_unix(hdr);
+        fclose(f);
+        return 1;
+    }
+    fclose(f);
+    return 2;
+}
+
+static int load_slot(int slot, Event *ev, int *have, int *sel,
+                     int *auto_mode, int *skip_mode, Uint64 *ev_time, Uint64 now) {
+    char dat[720], bmp[720];
+    slot_paths(slot, dat, sizeof(dat), bmp, sizeof(bmp));
+    FILE *f = fopen(dat, "rb");
+    if (!f) { push_toast("Q.load: no save"); return 0; }
+    uint32_t magic = 0;
+    int ok = fread(&magic, 4, 1, f) == 1;
+    char bgm[128] = "";
+    uint64_t pos = 0;
+    if (ok && magic == SAVE_MAGIC) {
+        uint32_t ver = 0;
+        uint64_t ts = 0;
+        char summary[240] = "";
+        ok = fread(&ver, 4, 1, f) == 1 && ver == SAVE_VERSION &&
+             fread(&ts, 8, 1, f) == 1 && rd_strf(f, summary, sizeof(summary));
+        if (ok) ok = vm_deserialize(f, ev, have, sel);
+        if (ok) ok = rd_strf(f, bgm, sizeof(bgm)) && fread(&pos, 8, 1, f) == 1;
+        if (ok) (void)vm_anim_deserialize(f);
+        if (ok) {
+            int mloaded = 0;
+            vm_menu_deserialize(f, &mloaded);
+            if (!mloaded && *have && ev->type == EV_MENU)
+                vm_menu_restore_fallback();
+            int eloaded = 0;
+            vm_ext_deserialize(f, &eloaded);
+            int cloaded = 0;
+            vm_cg_deserialize(f, &cloaded);
+        }
+    } else {
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        if (sz == (long)OFF_SAVE_LEN) {
+            unsigned char *ob = malloc(OFF_SAVE_LEN);
+            if (ob) {
+                fseek(f, 0, SEEK_SET);
+                size_t rn = fread(ob, 1, OFF_SAVE_LEN, f);
+                if (rn == OFF_SAVE_LEN) {
+                    ok = vm_official_restore(ob, OFF_SAVE_LEN, bgm, sizeof(bgm));
+                    if (ok) { memset(ev, 0, sizeof(*ev)); *have = 0; *sel = 0; }
+                } else ok = 0;
+                free(ob);
+            } else ok = 0;
+        } else ok = 0;
+    }
+    fclose(f);
+    if (!ok) { push_toast("Q.load failed"); return 0; }
+    audio_restore_bgm(bgm, pos);
+    g_shown_bg[0] = 0;
+    g_bgtex = NULL;
+    g_bg_kind = 0; g_prev_kind = 0; g_prev_tex = NULL; g_prev_bg[0] = 0; g_trans_type = 0;
+    g_fx_shown[0] = 0;
+    if (*have && ev->type == EV_WAIT) g_wait_until = now + (Uint64)ev->wait_ms;
+    if (*sel < 0 || *sel >= 12) *sel = 0;
+    *skip_mode = 0;
+    *auto_mode = getenv("SIM_AUTO") ? 1 : 0;
+    *ev_time = now;
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[save] load slot=%d file=%s bg=%s bgm=%s have=%d ev=%d\n",
+                slot, dat, vm_bg_name(), bgm, *have, ev ? (int)ev->type : -1);
+    push_toast("Q.load ok");
+    return 1;
+}
+
+static int in_rect(float mx, float my, int x, int y, int w, int h);
+
+/* ------------------------------------------------------------------ */
+/* save / load slot screen (config driven by [SAVE] / [LOAD])          */
+/* ------------------------------------------------------------------ */
+/* Real game numbering (verified in Lutris captures):
+   page 1..10 hold saves 001..010, 011..020, ... 091..100;
+   the "オートセーブ" tab lists the 10 rolling auto-save slots 101..110. */
+#define AUTO_SLOT_BASE 101
+#define SLOT_SUM_LINES 2
+#define SLOT_SUM_LINELEN 192
+static char g_sl_lines[10][SLOT_SUM_LINES][SLOT_SUM_LINELEN];
+static int g_sl_nlines[10];
+static int g_sl_newest_id;   /* slot id with the newest timestamp (0 = none) */
+
+static void cfg_ints_sec(const char *sec, const char *suffix, int *out, int max, int def) {
+    for (int i = 0; i < max; i++) out[i] = def;
+    char key[64];
+    snprintf(key, sizeof(key), "%s_%s", sec, suffix);
+    const char *v = cfg_get(sec, key);
+    if (!v) return;
+    const char *p = v;
+    for (int i = 0; i < max && *p; i++) {
+        out[i] = atoi(p);
+        const char *c = strchr(p, ',');
+        if (!c) break;
+        p = c + 1;
+    }
+}
+
+static const char *slot_pre(void) { return g_sl_open == 2 ? "SAVE" : "LOAD"; }
+
+static void slot_id_list(int ids[10]) {
+    for (int i = 0; i < 10; i++) {
+        if (g_sl_auto) ids[i] = AUTO_SLOT_BASE + i;
+        else ids[i] = g_sl_page * 10 + i + 1;
+    }
+}
+
+/* wrap a save summary into at most 2 lines (real slot text area, ~324px) */
+static void slot_wrap_summary(int i, const char *text, float maxw) {
+    g_sl_nlines[i] = 0;
+    if (!text || !*text || !g_font_slot) return;
+    char line[SLOT_SUM_LINELEN];
+    line[0] = 0;
+    int ll = 0;
+    const char *p = text;
+    while (*p) {
+        int n = utf8_len((unsigned char)*p);
+        if (*p == '\n') {
+            if (g_sl_nlines[i] < SLOT_SUM_LINES)
+                snprintf(g_sl_lines[i][g_sl_nlines[i]++], SLOT_SUM_LINELEN, "%s", line);
+            if (g_sl_nlines[i] >= SLOT_SUM_LINES) return;
+            line[0] = 0; ll = 0; p++;
+            continue;
+        }
+        char ch[8];
+        memcpy(ch, p, (size_t)n);
+        ch[n] = 0;
+        char test[SLOT_SUM_LINELEN + 8];
+        snprintf(test, sizeof(test), "%s%s", line, ch);
+        int tw = 0, th = 0;
+        TTF_GetStringSize(g_font_slot, test, 0, &tw, &th);
+        if (tw > (int)maxw && ll > 0) {
+            if (g_sl_nlines[i] >= SLOT_SUM_LINES) return;
+            snprintf(g_sl_lines[i][g_sl_nlines[i]++], SLOT_SUM_LINELEN, "%s", line);
+            if (g_sl_nlines[i] >= SLOT_SUM_LINES) return;
+            snprintf(line, sizeof(line), "%s", ch);
+            ll = (int)strlen(line);
+        } else {
+            snprintf(line, sizeof(line), "%s", test);
+            ll = (int)strlen(line);
+        }
+        p += n;
+    }
+    if (line[0] && g_sl_nlines[i] < SLOT_SUM_LINES)
+        snprintf(g_sl_lines[i][g_sl_nlines[i]++], SLOT_SUM_LINELEN, "%s", line);
+}
+
+static void slot_ui_free(void) {
+    for (int i = 0; i < 10; i++) {
+        if (g_sl_tex[i]) { SDL_DestroyTexture(g_sl_tex[i]); g_sl_tex[i] = NULL; }
+    }
+    if (g_sl_thumbsrc) { SDL_DestroySurface(g_sl_thumbsrc); g_sl_thumbsrc = NULL; }
+}
+
+static void slots_reload(void) {
+    for (int i = 0; i < 10; i++) {
+        if (g_sl_tex[i]) { SDL_DestroyTexture(g_sl_tex[i]); g_sl_tex[i] = NULL; }
+        g_sl_exists[i] = 0;
+        g_sl_sum[i][0] = 0;
+        g_sl_ts[i] = 0;
+        g_sl_nlines[i] = 0;
+    }
+    int ids[10];
+    slot_id_list(ids);
+    for (int i = 0; i < 10; i++) {
+        if (ids[i] < 0) continue;
+        int st = peek_slot(ids[i], g_sl_sum[i], sizeof(g_sl_sum[i]), &g_sl_ts[i]);
+        g_sl_exists[i] = st;
+        if (st == 1) {
+            char bmp[720];
+            slot_paths(ids[i], NULL, 0, bmp, sizeof(bmp));
+            SDL_Surface *surf = SDL_LoadBMP(bmp);
+            if (surf) {
+                g_sl_tex[i] = SDL_CreateTextureFromSurface(g_ren, surf);
+                SDL_DestroySurface(surf);
+            }
+            int tp[8]; cfg_ints_sec(slot_pre(), "B_TEXT_POS", tp, 8, 0);
+            int bs[16]; cfg_ints_sec(slot_pre(), "BASE_POS", bs, 16, 0);
+            float maxw = (float)((bs[4] > 0 ? bs[4] : 544) - tp[0] - 20);
+            slot_wrap_summary(i, g_sl_sum[i], maxw);
+        } else if (st == 2) {
+            snprintf(g_sl_sum[i], sizeof(g_sl_sum[i]), "(unsupported save)");
+        }
+    }
+    /* NEW! badge: newest save in the current group (manual slots 001-100
+       or auto-save slots 101-110), matching the real LOAD screen */
+    g_sl_newest_id = 0;
+    uint64_t best = 0;
+    int base = g_sl_auto ? AUTO_SLOT_BASE : 1;
+    int count = g_sl_auto ? 10 : 100;
+    for (int id = base; id < base + count; id++) {
+        char tmp[240];
+        uint64_t ts = 0;
+        if (peek_slot(id, tmp, sizeof(tmp), &ts) == 1 && ts > best) {
+            best = ts;
+            g_sl_newest_id = id;
+        }
+    }
+}
+
+static void slot_ui_close(void) {
+    if (!g_sl_open || g_sl_closing) return;
+    g_sl_closing = 1;
+    g_sl_anim_from = g_sl_alpha;
+    g_sl_anim_to = 0.0f;
+    g_sl_anim_dur = 500;
+    g_sl_anim_t0 = SDL_GetTicks();
+}
+
+static void slot_ui_finish_close(void) {
+    g_sl_open = 0;
+    g_sl_closing = 0;
+    g_sl_alpha = 0.0f;
+    g_sl_need_thumb = 0;
+    g_sl_del_armed = 0;
+    g_sl_del_dialog = 0;
+    g_sl_del_id = 0;
+    slot_ui_free();
+}
+
+static void slot_ui_open(int mode) {
+    g_sl_open = mode;
+    g_sl_page = 0;
+    g_sl_auto = 0;
+    g_sl_cursor = 0;
+    g_sl_alpha = 0.0f;
+    g_sl_closing = 0;
+    g_sl_del_armed = 0;
+    g_sl_del_dialog = 0;
+    g_sl_del_id = 0;
+    g_sl_anim_from = 0.0f;
+    g_sl_anim_to = 1.0f;
+    g_sl_anim_dur = 350;
+    g_sl_anim_t0 = SDL_GetTicks();
+    side_menu_close_immediate();
+    if (mode == 2) {
+        /* grab the game frame on the next draw, before the slot UI is
+           painted (and with the side menu already closed) */
+        g_sl_need_thumb = 1;
+    }
+    slots_reload();
+}
+
+static void slot_ui_update(Uint64 now) {
+    if (!g_sl_open) return;
+    float p = g_sl_anim_dur ? (float)(now - g_sl_anim_t0) / (float)g_sl_anim_dur : 1.0f;
+    if (p < 0) p = 0;
+    if (p > 1) p = 1;
+    g_sl_alpha = g_sl_anim_from + (g_sl_anim_to - g_sl_anim_from) * p;
+    if (g_sl_closing && p >= 1.0f) slot_ui_finish_close();
+}
+
+static void slot_ui_delete(int idx, int quiet) {
+    int ids[10];
+    slot_id_list(ids);
+    if (idx < 0 || idx >= 10 || ids[idx] < 0) return;
+    if (g_sl_exists[idx] == 0) { if (!quiet) push_toast("no save to delete"); return; }
+    char dat[720], bmp[720];
+    slot_paths(ids[idx], dat, sizeof(dat), bmp, sizeof(bmp));
+    remove(dat);
+    remove(bmp);
+    slots_reload();
+    if (!quiet) push_toast("deleted save");
+}
+
+static void slot_delete_by_id(int id) {
+    if (id <= 0) return;
+    char dat[720], bmp[720];
+    slot_paths(id, dat, sizeof(dat), bmp, sizeof(bmp));
+    remove(dat);
+    remove(bmp);
+}
+
+/* open the real-game confirmation dialog for the slot under the cursor */
+static void slot_delete_ask(int idx) {
+    int ids[10];
+    slot_id_list(ids);
+    if (idx < 0 || idx >= 10 || ids[idx] < 0) return;
+    if (g_sl_exists[idx] == 0) { push_toast("no save to delete"); return; }
+    g_sl_del_id = ids[idx];
+    g_sl_del_dialog = 1;
+}
+
+static void slot_delete_confirm_yes(void) {
+    if (!g_sl_del_dialog) return;
+    slot_delete_by_id(g_sl_del_id);
+    g_sl_del_dialog = 0;
+    g_sl_del_id = 0;
+    slots_reload();
+    push_toast("deleted save");
+}
+
+static void slot_ui_draw_content(Uint8 ga) {
+    const char *pre = slot_pre();
+    char nm[64];
+    snprintf(nm, sizeof(nm), "sys_%s_base", g_sl_open == 2 ? "save" : "load");
+    UiTex *base = ui_tex_get(g_ren, nm, 0);
+    if (base && base->tex)
+        ui_draw_scaled(base, (float)base->px, (float)base->pt, (float)base->w, (float)base->h);
+    snprintf(nm, sizeof(nm), "sys_%s_button", g_sl_open == 2 ? "save" : "load");
+    UiTex *sheet = ui_tex_get(g_ren, nm, 0);
+    if (!sheet || !sheet->tex) return;
+
+    /* page buttons + auto + delete + return from [SAVE]/[LOAD] config */
+    int pg[16], au[8], dl[8], rt[8], bs[16], tp[8], thp[8], ths[8];
+    cfg_ints_sec(pre, "PAGE_POS", pg, 16, 0);
+    cfg_ints_sec(pre, "AUTO_POS", au, 8, 0);
+    cfg_ints_sec(pre, "DEL_POS", dl, 8, 0);
+    cfg_ints_sec(pre, "RETURN_POS", rt, 8, 0);
+    cfg_ints_sec(pre, "BASE_POS", bs, 16, 0);
+    cfg_ints_sec(pre, "B_TEXT_POS", tp, 8, 0);
+    cfg_ints_sec(pre, "B_THUM_POS", thp, 8, 0);
+    int nw[8];
+    cfg_ints_sec(pre, "B_NEW_POS", nw, 8, 0);
+    int tw = 128, th = 72;
+    const char *tsz = cfg_get(pre, "SAVE_THUM_SIZE");
+    if (tsz) sscanf(tsz, "%d,%d", &tw, &th);
+
+    int page_max = cfg_int("SAVE", pre[0] == 'S' ? "SAVE_PAGE_MAX" : "SAVE_PAGE_MAX", 10);
+    /* LOAD uses LOAD_PAGE_MAX */
+    if (g_sl_open == 1) page_max = cfg_int(pre, "LOAD_PAGE_MAX", page_max);
+    if (page_max < 1) page_max = 10;
+    if (page_max > 10) page_max = 10;
+    int cnt = pg[6] > 0 ? pg[6] : page_max;
+    if (cnt > 10) cnt = 10;
+    for (int k = 0; k < cnt; k++) {
+        int active = (!g_sl_auto && g_sl_page == k);
+        int dx = pg[0] + k * (pg[9] > 0 ? pg[9] : pg[4]);
+        int hov = !g_sl_del_dialog && in_rect(g_mouse_x, g_mouse_y, dx, pg[1], pg[4], pg[5]);
+        int st = hov ? (g_mouse_down ? 2 : 1) : (active ? 1 : 0);
+        float sx = (float)(pg[2] + k * (pg[11] > 0 ? pg[11] : pg[4]));
+        float sy = (float)(pg[3] + st * pg[5]);
+        ui_draw_crop(sheet, sx, sy, (float)pg[4], (float)pg[5],
+                     (float)dx, (float)pg[1], (float)pg[4], (float)pg[5]);
+    }
+    if (au[4] > 0) {
+        int hov;
+        hov = !g_sl_del_dialog && in_rect(g_mouse_x, g_mouse_y, au[0], au[1], au[4], au[5]);
+        ui_draw_crop(sheet, (float)au[2],
+                     (float)(au[3] + (hov ? (g_mouse_down ? 2 : 1) : (g_sl_auto ? 1 : 0)) * au[5]),
+                     (float)au[4], (float)au[5], (float)au[0], (float)au[1],
+                     (float)au[4], (float)au[5]);
+        hov = !g_sl_del_dialog && in_rect(g_mouse_x, g_mouse_y, dl[0], dl[1], dl[4], dl[5]);
+        ui_draw_crop(sheet, (float)dl[2],
+                     (float)(dl[3] + (hov ? (g_mouse_down ? 2 : 1)
+                                          : (g_sl_del_armed ? 1 : 0)) * dl[5]),
+                     (float)dl[4], (float)dl[5], (float)dl[0], (float)dl[1],
+                     (float)dl[4], (float)dl[5]);
+        hov = !g_sl_del_dialog && in_rect(g_mouse_x, g_mouse_y, rt[0], rt[1], rt[4], rt[5]);
+        ui_draw_crop(sheet, (float)rt[2],
+                     (float)(rt[3] + (hov ? (g_mouse_down ? 2 : 1) : 0) * rt[5]),
+                     (float)rt[4], (float)rt[5], (float)rt[0], (float)rt[1],
+                     (float)rt[4], (float)rt[5]);
+    }
+
+    int cols = bs[8] > 0 ? bs[8] : 2, rows = bs[7] > 0 ? bs[7] : 5;
+    int rowstep = bs[10] > 0 ? bs[10] : bs[5];
+    int colstep = bs[13] > 0 ? bs[13] : bs[4];
+    for (int i = 0; i < cols * rows && i < 10; i++) {
+        int col = i % cols, row = i / cols;
+        int dx = bs[0] + col * colstep;
+        int dy = bs[1] + row * rowstep;
+        int sel = (i == g_sl_cursor);
+        (void)sel;
+        int hov = !g_sl_del_dialog && in_rect(g_mouse_x, g_mouse_y, dx, dy, bs[4], bs[5]);
+        /* the original only highlights the slot under the mouse (plus
+           pressed state); there is no persistent keyboard cursor highlight */
+        int st = hov ? (g_mouse_down ? 2 : 1) : 0;
+        ui_draw_crop(sheet, (float)bs[2], (float)(bs[3] + st * bs[5]),
+                     (float)bs[4], (float)bs[5], (float)dx, (float)dy,
+                     (float)bs[4], (float)bs[5]);
+        if (g_sl_tex[i]) {
+            SDL_SetTextureBlendMode(g_sl_tex[i], SDL_BLENDMODE_BLEND);
+            SDL_SetTextureAlphaMod(g_sl_tex[i], ga);
+            SDL_FRect dst = { (float)(dx + thp[0]), (float)(dy + thp[1]), (float)tw, (float)th };
+            SDL_RenderTexture(g_ren, g_sl_tex[i], NULL, &dst);
+            SDL_SetTextureAlphaMod(g_sl_tex[i], 255);
+        }
+        int ids[10];
+        slot_id_list(ids);
+        /* Real slot text layout (measured from Lutris capture):
+             dx+200, dy+10 : "No.xxx"         (16px serif)
+             dx+211, dy+27 : date / placeholder (20px serif)
+             dx+211, dy+48 : summary, <=2 lines, 20px step (20px serif)
+           Text stays white in normal, hovered and pressed states. */
+        SDL_Color colw = { 255, 255, 255, ga };
+        int tx = dx + tp[0], ty = dy + tp[1];
+        if (nw[4] > 0 && g_sl_newest_id && ids[i] == g_sl_newest_id &&
+            g_sl_exists[i] == 1) {
+            ui_draw_crop(sheet, (float)nw[2], (float)nw[3], (float)nw[4], (float)nw[5],
+                         (float)(dx + nw[0]), (float)(dy + nw[1]),
+                         (float)nw[4], (float)nw[5]);
+        }
+        char lab[32];
+        snprintf(lab, sizeof(lab), "No.%03d", ids[i]);
+        draw_text_font(g_font_slot_no, lab, (float)tx, (float)ty, colw);
+        char db[64];
+        if (g_sl_exists[i] == 1 && g_sl_ts[i]) {
+            time_t tt = (time_t)g_sl_ts[i];
+            struct tm *tmv = localtime(&tt);
+            db[0] = 0;
+            if (tmv) strftime(db, sizeof(db), "%Y/%m/%d %H:%M", tmv);
+        } else {
+            snprintf(db, sizeof(db), "----/--/-- --:--");
+        }
+        draw_text_font(g_font_slot, db, (float)(tx + 11), (float)(dy + 27), colw);
+        if (g_sl_exists[i] == 1) {
+            /* keep wrapped summary inside the slot frame (clip, like the
+               original list widget) */
+            SDL_Rect clip = { dx + 2, dy + 2, bs[4] - 4, bs[5] - 4 };
+            SDL_SetRenderClipRect(g_ren, &clip);
+            for (int k = 0; k < g_sl_nlines[i]; k++)
+                draw_text_font(g_font_slot, g_sl_lines[i][k],
+                               (float)(tx + 11), (float)(dy + 48 + k * 20), colw);
+            SDL_SetRenderClipRect(g_ren, NULL);
+        } else if (g_sl_exists[i] == 2) {
+            draw_text_font(g_font_slot, g_sl_sum[i], (float)(tx + 11), (float)(dy + 48), colw);
+        }
+    }
+    (void)ths;
+    if (g_sl_del_dialog) slot_delete_dialog_draw(ga);
+}
+
+/* ---- delete confirmation dialog (layout measured from real capture) ----
+   Outer frame 453..826 x 270..429; message ink centered at ~(641,316);
+   YES box 521..624, NO box 655..758, both y 368..393. */
+static void dialog_draw_box(int bx, int by, const char *label, Uint8 ga) {
+    const int bw = 104, bh = 26;
+    int hov = in_rect(g_mouse_x, g_mouse_y, (float)bx, (float)by, (float)bw, (float)bh);
+    int press = hov && g_mouse_down;
+    /* the box interior is a darker translucent slab over the gradient */
+    int fa = press ? 48 : (hov ? 84 : 128);
+    fill_rect((float)(bx + 1), (float)(by + 1), (float)(bw - 2), (float)(bh - 2),
+              0, 0, 0, (Uint8)fa);
+    Uint8 bc = hov ? 255 : 216;
+    fill_rect((float)bx, (float)by, (float)bw, 1.0f, bc, bc, bc, ga);
+    fill_rect((float)bx, (float)(by + bh - 1), (float)bw, 1.0f, bc, bc, bc, ga);
+    fill_rect((float)bx, (float)by, 1.0f, (float)bh, bc, bc, bc, ga);
+    fill_rect((float)(bx + bw - 1), (float)by, 1.0f, (float)bh, bc, bc, bc, ga);
+
+    /* serif capitals, extra ~5.5px letter spacing, centered in the box */
+    SDL_Color col = { 255, 255, 255, ga };
+    const float spacing = label[0] == 'Y' ? 6.5f : 4.5f;
+    float tw = 0.0f;
+    int n = (int)strlen(label);
+    for (int i = 0; i < n; i++) {
+        char ch[2] = { label[i], 0 };
+        int cw = 0, chh = 0;
+        TTF_GetStringSize(g_font_dialog_btn, ch, 0, &cw, &chh);
+        tw += (float)cw + (i + 1 < n ? spacing : 0.0f);
+    }
+    float x = (float)bx + ((float)bw - tw) * 0.5f;
+    float y = (float)by - 7.0f;
+    for (int i = 0; i < n; i++) {
+        char ch[2] = { label[i], 0 };
+        int cw = 0, chh = 0;
+        draw_text_cached(g_font_dialog_btn, ch, x, y, col);
+        TTF_GetStringSize(g_font_dialog_btn, ch, 0, &cw, &chh);
+        x += (float)cw + spacing;
+    }
+}
+
+static void slot_delete_dialog_draw(Uint8 ga) {
+    enum { DX = 453, DY = 270, DW = 374, DH = 160 };
+    /* translucent dark panel, vertical gradient from black to ~#565656 */
+    SDL_BlendMode prev_bm = SDL_BLENDMODE_BLEND;
+    SDL_GetRenderDrawBlendMode(g_ren, &prev_bm);
+    SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_BLEND);
+    float a = 200.0f / 255.0f * ((float)ga / 255.0f);
+    for (int y = DY + 1; y < DY + DH - 1; y++) {
+        float level = 0.617f * (float)(y - 283);
+        if (level < 0.0f) level = 0.0f;
+        if (level > 255.0f) level = 255.0f;
+        Uint8 c = (Uint8)(level + 0.5f);
+        SDL_SetRenderDrawColor(g_ren, c, c, c, (Uint8)(a * 255.0f + 0.5f));
+        SDL_FRect r = { (float)(DX + 1), (float)y, (float)(DW - 2), 1.0f };
+        SDL_RenderFillRect(g_ren, &r);
+    }
+    /* 1px frame */
+    Uint8 fc = 216;
+    fill_rect((float)DX, (float)DY, (float)DW, 1.0f, fc, fc, fc, ga);
+    fill_rect((float)DX, (float)(DY + DH - 1), (float)DW, 1.0f, fc, fc, fc, ga);
+    fill_rect((float)DX, (float)DY, 1.0f, (float)DH, fc, fc, fc, ga);
+    fill_rect((float)(DX + DW - 1), (float)DY, 1.0f, (float)DH, fc, fc, fc, ga);
+
+    /* message */
+    const char *msg = "データを削除します。";
+    int mw = 0, mh = 0;
+    TTF_GetStringSize(g_font_dialog_msg, msg, 0, &mw, &mh);
+    SDL_Color col = { 255, 255, 255, ga };
+    draw_text_cached(g_font_dialog_msg, msg, 648.0f - (float)mw * 0.5f, 299.0f, col);
+
+    /* YES / NO */
+    dialog_draw_box(521, 368, "YES", ga);
+    dialog_draw_box(655, 368, "NO", ga);
+    SDL_SetRenderDrawBlendMode(g_ren, prev_bm);
+}
+
+static SDL_Texture *g_sl_rt;
+
+static void slot_ui_draw(void) {
+    if (!g_sl_open || g_sl_alpha <= 0.001f) return;
+    Uint8 ga = (Uint8)(g_sl_alpha * 255.0f + 0.5f);
+    if (ga >= 255) {
+        slot_ui_draw_content(255);
+        return;
+    }
+    if (!g_sl_rt) {
+        g_sl_rt = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888,
+                                    SDL_TEXTUREACCESS_TARGET, WIN_W, WIN_H);
+        if (!g_sl_rt) { slot_ui_draw_content(255); return; }
+    }
+    SDL_Texture *prev_tgt = SDL_GetRenderTarget(g_ren);
+    if (!SDL_SetRenderTarget(g_ren, g_sl_rt)) { slot_ui_draw_content(255); return; }
+    SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 0);
+    SDL_RenderClear(g_ren);
+    slot_ui_draw_content(255);
+    SDL_SetRenderTarget(g_ren, prev_tgt);
+    SDL_SetTextureBlendMode(g_sl_rt, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureAlphaMod(g_sl_rt, ga);
+    SDL_FRect dst = { 0, 0, (float)WIN_W, (float)WIN_H };
+    SDL_RenderTexture(g_ren, g_sl_rt, NULL, &dst);
+    SDL_SetTextureAlphaMod(g_sl_rt, 255);
+}
+
+static void slot_ui_activate(int idx, Event *ev, int *have, int *sel,
+                             int *auto_mode, int *skip_mode, Uint64 *ev_time) {
+    int ids[10];
+    slot_id_list(ids);
+    if (idx < 0 || idx >= 10) return;
+    int id = ids[idx];
+    if (id < 0) return;
+    if (g_sl_open == 1) {
+        if (g_sl_exists[idx] == 0) { push_toast("no data"); return; }
+        if (g_sl_exists[idx] == 2) { push_toast("unsupported save format"); return; }
+        if (load_slot(id, ev, have, sel, auto_mode, skip_mode, ev_time, SDL_GetTicks()))
+            slot_ui_close();
+    } else {
+        int can = (*have && ev && (ev->type == EV_TEXT || ev->type == EV_CHOICE || ev->type == EV_WAIT));
+        if (!can) { push_toast("cannot save here"); return; }
+        if (save_slot(id, ev, *have, *sel)) {
+            slots_reload();
+            if (getenv("SIM_TRACE")) fprintf(stderr, "[slotui] saved slot=%d idx=%d\n", id, idx);
+        }
+    }
+}
+
+static void slot_ui_click(float mx, float my, Event *ev, int *have, int *sel,
+                          int *auto_mode, int *skip_mode, Uint64 *ev_time) {
+    const char *pre = slot_pre();
+    int pg[16], au[8], dl[8], rt[8], bs[16];
+    cfg_ints_sec(pre, "PAGE_POS", pg, 16, 0);
+    cfg_ints_sec(pre, "AUTO_POS", au, 8, 0);
+    cfg_ints_sec(pre, "DEL_POS", dl, 8, 0);
+    cfg_ints_sec(pre, "RETURN_POS", rt, 8, 0);
+    cfg_ints_sec(pre, "BASE_POS", bs, 16, 0);
+    if (g_sl_del_dialog) {
+        if (in_rect(mx, my, 521, 368, 104, 26)) {
+            slot_delete_confirm_yes();
+        } else if (in_rect(mx, my, 655, 368, 104, 26)) {
+            /* NO: close dialog, keep the delete mode armed (verified in real game) */
+            g_sl_del_dialog = 0;
+            g_sl_del_id = 0;
+        }
+        return;
+    }
+    if (rt[4] > 0 && in_rect(mx, my, rt[0], rt[1], rt[4], rt[5])) { slot_ui_close(); return; }
+    if (au[4] > 0 && in_rect(mx, my, au[0], au[1], au[4], au[5])) {
+        g_sl_auto = 1; g_sl_cursor = 0; slots_reload(); return;
+    }
+    if (dl[4] > 0 && in_rect(mx, my, dl[0], dl[1], dl[4], dl[5])) {
+        g_sl_del_armed = !g_sl_del_armed;
+        return;
+    }
+    int cnt = pg[6] > 0 ? pg[6] : 10;
+    for (int k = 0; k < cnt; k++) {
+        int px = pg[0] + k * (pg[9] > 0 ? pg[9] : pg[4]);
+        if (in_rect(mx, my, px, pg[1], pg[4], pg[5])) {
+            g_sl_auto = 0; g_sl_page = k; g_sl_cursor = 0; slots_reload(); return;
+        }
+    }
+    int cols = bs[8] > 0 ? bs[8] : 2, rows = bs[7] > 0 ? bs[7] : 5;
+    int rowstep = bs[10] > 0 ? bs[10] : bs[5];
+    int colstep = bs[13] > 0 ? bs[13] : bs[4];
+    for (int i = 0; i < cols * rows && i < 10; i++) {
+        int dx = bs[0] + (i % cols) * colstep;
+        int dy = bs[1] + (i / cols) * rowstep;
+        if (in_rect(mx, my, dx, dy, bs[4], bs[5])) {
+            g_sl_cursor = i;
+            if (g_sl_del_armed) { slot_delete_ask(i); return; }
+            slot_ui_activate(i, ev, have, sel, auto_mode, skip_mode, ev_time);
+            return;
+        }
+    }
+}
+
+static void slot_ui_hover(float mx, float my) {
+    const char *pre = slot_pre();
+    int bs[16];
+    cfg_ints_sec(pre, "BASE_POS", bs, 16, 0);
+    int cols = bs[8] > 0 ? bs[8] : 2, rows = bs[7] > 0 ? bs[7] : 5;
+    int rowstep = bs[10] > 0 ? bs[10] : bs[5];
+    int colstep = bs[13] > 0 ? bs[13] : bs[4];
+    for (int i = 0; i < cols * rows && i < 10; i++) {
+        int dx = bs[0] + (i % cols) * colstep;
+        int dy = bs[1] + (i / cols) * rowstep;
+        if (in_rect(mx, my, dx, dy, bs[4], bs[5])) { g_sl_cursor = i; return; }
+    }
+}
+
+/* read TWB_* group-2 entries from [MESSAGEWINDOW] into clickable bar buttons */
+static void load_bar_buttons(void) {
+    g_bar_n = 0;
+    int twm_w = cfg_int("MESSAGEWINDOW", "TWM_WIDTH_02", 1280);
+    int twm_h = cfg_int("MESSAGEWINDOW", "TWM_HEIGHT_02", 78);
+    int bar_x = (WIN_W - twm_w) / 2;
+    int bar_y = WIN_H - twm_h;
+    g_bar_w = twm_w; g_bar_h = twm_h; g_bar_gx = bar_x; g_bar_gy = bar_y;
+    g_bottom_off = (float)twm_h; g_bottom_anim = 0; g_bottom_hover = 0;
+    int n = cfg_count("MESSAGEWINDOW");
+    for (int i = 0; i < n && g_bar_n < 32; i++) {
+        const char *k = cfg_key_at("MESSAGEWINDOW", i);
+        const char *v = cfg_val_at("MESSAGEWINDOW", i);
+        if (!k || !v || strncmp(k, "TWB_", 4) != 0) continue;
+        int f[8];
+        if (sscanf(v, "%d,%d,%d,%d,%d,%d,%d,%d",
+                   &f[0], &f[1], &f[2], &f[3], &f[4], &f[5], &f[6], &f[7]) != 8)
+            continue;
+        if (!f[0] || f[1] != 2 || f[6] <= 0 || f[7] <= 0) continue;
+        BarBtn *b = &g_bar_btns[g_bar_n++];
+        snprintf(b->action, sizeof(b->action), "%s", k + 4);
+        b->x = bar_x + f[2]; b->y = bar_y + f[3];
+        b->sx = f[4]; b->sy = f[5]; b->w = f[6]; b->h = f[7];
+    }
+}
+
+/* 2018 build TEXT_BUTTON_TYPE_02=0: persistent toolbar (TWB group 0).
+   Coordinates are offsets inside the message-window canvas. */
+static void load_persistent_buttons(void) {
+    g_ptb_n = 0;
+    if (cfg_int("MESSAGEWINDOW", "TEXT_BUTTON_TYPE_02", 4) != 0) return;
+    int mwx = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_X", 0);
+    int mwy = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_Y", 463);
+    int n = cfg_count("MESSAGEWINDOW");
+    for (int i = 0; i < n && g_ptb_n < 16; i++) {
+        const char *k = cfg_key_at("MESSAGEWINDOW", i);
+        const char *v = cfg_val_at("MESSAGEWINDOW", i);
+        if (!k || !v || strncmp(k, "TWB_", 4) != 0) continue;
+        int f[8];
+        if (sscanf(v, "%d,%d,%d,%d,%d,%d,%d,%d",
+                   &f[0], &f[1], &f[2], &f[3], &f[4], &f[5], &f[6], &f[7]) != 8)
+            continue;
+        if (!f[0] || f[1] != 0 || f[6] <= 0 || f[7] <= 0) continue;
+        if (strcasecmp(k + 4, "CLOSE") == 0) continue;
+        BarBtn *b = &g_ptb_btns[g_ptb_n++];
+        memset(b, 0, sizeof(*b));
+        snprintf(b->action, sizeof(b->action), "%s", k + 4);
+        b->x = mwx + f[2]; b->y = mwy + f[3];
+        b->sx = f[4]; b->sy = f[5]; b->w = f[6]; b->h = f[7];
+    }
+    if (getenv("SIM_TRACE")) {
+        fprintf(stderr, "[menu] persistent toolbar buttons=%d\n", g_ptb_n);
+        for (int i = 0; i < g_ptb_n; i++)
+            fprintf(stderr, "  [ptb] %s @%d,%d src=%d,%d %dx%d\n",
+                    g_ptb_btns[i].action, g_ptb_btns[i].x, g_ptb_btns[i].y,
+                    g_ptb_btns[i].sx, g_ptb_btns[i].sy,
+                    g_ptb_btns[i].w, g_ptb_btns[i].h);
+    }
+}
+
+/* 2018 build TEXT_BUTTON_TYPE_01=2: top hover menu (TWB group 1). */
+static void load_top_buttons(void) {
+    g_top_n = 0;
+    g_top_h = cfg_int("MESSAGEWINDOW", "TWM_HEIGHT_01", 48);
+    if (g_top_h < 1) g_top_h = 48;
+    int n = cfg_count("MESSAGEWINDOW");
+    for (int i = 0; i < n && g_top_n < 16; i++) {
+        const char *k = cfg_key_at("MESSAGEWINDOW", i);
+        const char *v = cfg_val_at("MESSAGEWINDOW", i);
+        if (!k || !v || strncmp(k, "TWB_", 4) != 0) continue;
+        int f[8];
+        if (sscanf(v, "%d,%d,%d,%d,%d,%d,%d,%d",
+                   &f[0], &f[1], &f[2], &f[3], &f[4], &f[5], &f[6], &f[7]) != 8)
+            continue;
+        if (!f[0] || f[1] != 1 || f[6] <= 0 || f[7] <= 0) continue;
+        if (strcasecmp(k + 4, "SCENE_BACK") == 0) continue;
+        BarBtn *b = &g_top_btns[g_top_n++];
+        memset(b, 0, sizeof(*b));
+        snprintf(b->action, sizeof(b->action), "%s", k + 4);
+        b->x = f[2]; b->y = f[3];
+        b->sx = f[4]; b->sy = f[5]; b->w = f[6]; b->h = f[7];
+    }
+    if (getenv("SIM_TRACE")) {
+        fprintf(stderr, "[menu] top hover menu h=%d buttons=%d\n", g_top_h, g_top_n);
+        for (int i = 0; i < g_top_n; i++)
+            fprintf(stderr, "  [top] %s @%d,%d src=%d,%d %dx%d\n",
+                    g_top_btns[i].action, g_top_btns[i].x, g_top_btns[i].y,
+                    g_top_btns[i].sx, g_top_btns[i].sy,
+                    g_top_btns[i].w, g_top_btns[i].h);
+    }
+}
+
+/* read TWB_* group-1 entries from [MESSAGEWINDOW]: right-edge vertical menu.
+   TEXT_BUTTON_TYPE_01=3 anchors the TWM_*_01 canvas (126x720) to right/bottom. */
+static void load_side_buttons(void) {
+    g_side_n = 0;
+    int btype = cfg_int("MESSAGEWINDOW", "TEXT_BUTTON_TYPE_01", 3);
+    if (btype == 2) {
+        g_side_gx = WIN_W; g_side_gy = 0; g_side_gw = 0; g_side_gh = 0;
+        load_top_buttons();
+        return;
+    }
+    int twm_w = cfg_int("MESSAGEWINDOW", "TWM_WIDTH_01", 126);
+    int twm_h = cfg_int("MESSAGEWINDOW", "TWM_HEIGHT_01", 720);
+    g_side_gx = WIN_W - twm_w;
+    g_side_gy = WIN_H - twm_h;
+    g_side_gw = twm_w; g_side_gh = twm_h;
+    int n = cfg_count("MESSAGEWINDOW");
+    for (int i = 0; i < n && g_side_n < 8; i++) {
+        const char *k = cfg_key_at("MESSAGEWINDOW", i);
+        const char *v = cfg_val_at("MESSAGEWINDOW", i);
+        if (!k || !v || strncmp(k, "TWB_", 4) != 0) continue;
+        int f[8];
+        if (sscanf(v, "%d,%d,%d,%d,%d,%d,%d,%d",
+                   &f[0], &f[1], &f[2], &f[3], &f[4], &f[5], &f[6], &f[7]) != 8)
+            continue;
+        if (!f[0] || f[1] != 1 || f[6] <= 0 || f[7] <= 0) continue;
+        SideBtn *b = &g_side_btns[g_side_n++];
+        snprintf(b->action, sizeof(b->action), "%s", k + 4);
+        b->x = g_side_gx + f[2]; b->y = g_side_gy + f[3];
+        b->sx = f[4]; b->sy = f[5]; b->w = f[6]; b->h = f[7];
+    }
+    if (getenv("SIM_TRACE")) {
+        fprintf(stderr, "[menu] side group=%dx%d at (%d,%d) buttons=%d\n",
+                g_side_gw, g_side_gh, g_side_gx, g_side_gy, g_side_n);
+        for (int i = 0; i < g_side_n; i++)
+            fprintf(stderr, "  [side] %s @%d,%d src=%d,%d %dx%d\n",
+                    g_side_btns[i].action, g_side_btns[i].x, g_side_btns[i].y,
+                    g_side_btns[i].sx, g_side_btns[i].sy,
+                    g_side_btns[i].w, g_side_btns[i].h);
+    }
+}
+
+/* right-edge menu hover / fade (exe 0x422b70 polls TWB groups; 0x422720
+   animates group 1 opacity out over 200 ms, group 2 slides up from below) */
+static void side_menu_close_immediate(void) {
+    g_side_open = 0; g_side_alpha = 0.0f; g_side_fading = 0; g_side_hover = -1;
+}
+
+static int side_menu_hit(float mx, float my) {
+    for (int i = 0; i < g_side_n; i++) {
+        SideBtn *b = &g_side_btns[i];
+        int vw = b->x + b->w > WIN_W ? WIN_W - b->x : b->w;
+        if (mx >= b->x && mx < b->x + vw && my >= b->y && my < b->y + b->h)
+            return i;
+    }
+    return -1;
+}
+
+static void side_menu_click(void) {
+    if (g_side_hover < 0 || g_side_hover >= g_side_n) return;
+    const char *a = g_side_btns[g_side_hover].action;
+    if (strcasecmp(a, "SAVE") == 0) {
+        side_menu_close_immediate();
+        slot_ui_open(2);
+    } else if (strcasecmp(a, "LOAD") == 0) {
+        side_menu_close_immediate();
+        slot_ui_open(1);
+    } else if (strcasecmp(a, "SYSTEM") == 0 || strcasecmp(a, "SYSTEM2") == 0) {
+        side_menu_close_immediate();
+        g_sys_open = 1;
+    } else if (strcasecmp(a, "TITLE") == 0) {
+        side_menu_close_immediate();
+        g_want_title = 1;
+    } else if (strcasecmp(a, "EXIT") == 0) {
+        side_menu_close_immediate();
+        g_want_exit = 1;
+    }
+    if (getenv("SIM_TRACE")) fprintf(stderr, "[menu] click %s\n", a);
+}
+
+static void ui_action(const char *action, Event *ev, int *have, int *sel,
+                      int *auto_mode, int *skip_mode, Uint64 *ev_time, Uint64 now) {
+    if (!action) return;
+    if (strcasecmp(action, "QSAVE") == 0) {
+        save_slot(QUICK_SLOT, ev, *have, *sel);
+    } else if (strcasecmp(action, "QLOAD") == 0) {
+        load_slot(QUICK_SLOT, ev, have, sel, auto_mode, skip_mode, ev_time, now);
+    } else if (strcasecmp(action, "SKIP") == 0) {
+        *skip_mode = !*skip_mode;
+        if (*skip_mode) *auto_mode = 0;
+        *ev_time = now;
+    } else if (strcasecmp(action, "AUTO") == 0) {
+        *auto_mode = !*auto_mode;
+        if (*auto_mode) *skip_mode = 0;
+        *ev_time = now;
+    } else if (strcasecmp(action, "SYSTEM") == 0) {
+        g_sys_open = !g_sys_open;
+    } else if (strcasecmp(action, "VOICE") == 0) {
+        if (*have && ev->type == EV_TEXT && ev->voice[0])
+            audio_on_sound(SND_VOICE_PLAY, ev->voice, 0);
+    } else if (strcasecmp(action, "BACKLOG") == 0) {
+        g_log_open = 1;
+        g_log_page = 0;
+    } else if (strcasecmp(action, "CLOSE") == 0) {
+        g_text_hidden = !g_text_hidden;
+    }
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[ui] action=%s have=%d skip=%d auto=%d\n",
+                action, *have, *skip_mode, *auto_mode);
+}
+
+static int ext_twb_allowed(const Event *ev, int have) {
+    if (!have || !ev) return 0;
+    if (g_sl_open || g_sys_open || g_log_open || g_text_hidden) return 0;
+    if (title_menu_state(ev, have)) return 0;
+    if (vm_gallery_active()) return 0;
+    if (ev->type == EV_END || ev->type == EV_STATUS) return 0;
+    return 1;
+}
+
+static void twb_action(const char *a, Event *ev, int *have, int *sel,
+                       int *auto_mode, int *skip_mode, Uint64 *ev_time, Uint64 now) {
+    if (!a) return;
+    if (strcasecmp(a, "SAVE") == 0) {
+        slot_ui_open(2);
+    } else if (strcasecmp(a, "LOAD") == 0) {
+        slot_ui_open(1);
+    } else if (strcasecmp(a, "SYSTEM") == 0 || strcasecmp(a, "SYSTEM2") == 0) {
+        g_sys_open = 1;
+        g_sys_page = 1;
+    } else if (strcasecmp(a, "TITLE") == 0) {
+        g_want_title = 1;
+    } else if (strcasecmp(a, "EXIT") == 0) {
+        g_want_exit = 1;
+    } else if (strcasecmp(a, "BGV_FLAG_CHANGE") == 0) {
+        /* handled by engine audio state; nothing to do here */
+    } else {
+        ui_action(a, ev, have, sel, auto_mode, skip_mode, ev_time, now);
+    }
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[twb] action=%s\n", a);
+}
+
+static void on_sys_action(int kind, const char *arg) {
+    if (kind == SYS_EXIT) {
+        g_want_exit = 1;
+    } else if (kind == SYS_OPEN_URL) {
+        char msg[192];
+        snprintf(msg, sizeof(msg), "URL: http://%s", arg ? arg : "");
+        push_toast(msg);
+        if (getenv("SIM_TRACE")) fprintf(stderr, "[sys] open url http://%s\n", arg ? arg : "");
+    } else if (kind == SYS_OPEN_LOAD) {
+        slot_ui_open(1);
+    } else if (kind == SYS_OPEN_SAVE) {
+        slot_ui_open(2);
+    }
+}
+
+static void log_push(const Event *ev) {
+    if (!ev || !ev->text[0]) return;
+    if (ev->type != EV_TEXT && ev->type != EV_CHOICE) return;
+    if (g_log_n > 0) {
+        LogEnt *last = &g_log[g_log_n - 1];
+        if (strcmp(last->speaker, ev->speaker) == 0 && strcmp(last->text, ev->text) == 0)
+            return;
+    }
+    if (g_log_n >= LOG_MAX) {
+        memmove(&g_log[0], &g_log[1], sizeof(LogEnt) * (LOG_MAX - 1));
+        g_log_n = LOG_MAX - 1;
+    }
+    LogEnt *e = &g_log[g_log_n++];
+    snprintf(e->speaker, sizeof(e->speaker), "%s", ev->speaker);
+    snprintf(e->text, sizeof(e->text), "%s", ev->text);
+}
+
+static int log_page_size(void) {
+    int m = cfg_int("BACKLOG", "BACKLOG_MAX", 4);
+    if (m < 1) m = 1;
+    if (m > 8) m = 8;
+    return m;
+}
+
+static int log_max_page(void) {
+    int ps = log_page_size();
+    if (g_log_n <= ps) return 0;
+    return (g_log_n - 1) / ps;
+}
+
+static void draw_backlog(void) {
+    UiTex *base = ui_tex_get(g_ren, "sys_backlog_base", 0);
+    if (base && base->tex)
+        ui_draw_scaled(base, (float)base->px, (float)base->pt, (float)base->w, (float)base->h);
+    else
+        fill_rect(0, 0, WIN_W, WIN_H, 8, 8, 10, 255);
+
+    int px = cfg_int("BACKLOG", "BACKLOG_POS_X", 94);
+    int py = cfg_int("BACKLOG", "BACKLOG_POS_Y", 100);
+    int nx = cfg_int("BACKLOG", "BACKLOG_NEXT_X", 0);
+    int ny = cfg_int("BACKLOG", "BACKLOG_NEXT_Y", 160);
+    int nmx = cfg_int("BACKLOG", "BACKLOG_NAME_X", 0);
+    int nmy = cfg_int("BACKLOG", "BACKLOG_NAME_Y", -30);
+    int ps = log_page_size();
+    if (ps < 1) ps = 1;
+    if (g_log_page > log_max_page()) g_log_page = log_max_page();
+    if (g_log_page < 0) g_log_page = 0;
+    int end = g_log_n - g_log_page * ps;
+    int start = end - ps;
+    if (start < 0) start = 0;
+    for (int i = start; i < end && i < g_log_n; i++) {
+        int j = i - start;
+        float bx = (float)(px + j * nx);
+        float by = (float)(py + j * ny);
+        LogEnt *e = &g_log[i];
+        if (e->speaker[0])
+            draw_text_shadow(e->speaker, bx + (float)nmx, by + (float)nmy,
+                             (SDL_Color){255, 222, 170, 255});
+        int tw = WIN_W - px - 150;
+        if (tw < 200) tw = 200;
+        draw_wrapped(e->text, bx, by, (float)tw, 32.0f,
+                     (SDL_Color){245, 242, 235, 255});
+    }
+    char hint[128];
+    snprintf(hint, sizeof(hint), "PAGE %d/%d  [WHEEL / UP / DOWN] scroll  [ESC / RIGHT CLICK] close",
+             g_log_page + 1, log_max_page() + 1);
+    draw_text_small(hint, 94, 690, (SDL_Color){170, 160, 150, 255});
+}
+
+static void draw_side_menu(void) {
+    if (!g_side_open || g_side_alpha <= 0.001f) return;
+    ui_global_alpha = g_side_alpha;
+    char nm[64];
+    win_asset(nm, sizeof(nm), "sys_window_menu_a");
+    draw_asset_in_canvas(nm, 0, (float)g_side_gx, (float)g_side_gy);
+    win_asset(nm, sizeof(nm), "sys_window_button");
+    UiTex *btn = ui_tex_get(g_ren, nm, 0);
+    if (btn && btn->tex) {
+        for (int i = 0; i < g_side_n; i++) {
+            SideBtn *b = &g_side_btns[i];
+            int row = (i == g_side_hover) ? (g_side_pressed ? 2 : 1) : 0;
+            float sy = (float)b->sy + (float)(row * b->h);
+            ui_draw_crop(btn, (float)b->sx, sy, (float)b->w, (float)b->h,
+                         (float)b->x, (float)b->y, (float)b->w, (float)b->h);
+        }
+    }
+    ui_global_alpha = 1.0f;
+}
+
+/* per-frame hover / transition update for the two message-window button groups */
+static void ui_groups_update(int active, Uint64 now) {
+    /* group 1: right-edge vertical menu (instant appear, 200ms fade out) */
+    int in_side = active && g_mouse_x >= (float)g_side_gx && g_mouse_x < (float)WIN_W &&
+                  g_mouse_y >= (float)g_side_gy && g_mouse_y < (float)(g_side_gy + g_side_gh);
+    if (!active) {
+        side_menu_close_immediate();
+    } else if (in_side) {
+        if (!g_side_open) { g_side_open = 1; g_side_fading = 0; }
+        g_side_alpha = 1.0f;
+    } else if (g_side_open) {
+        if (!g_side_fading) { g_side_fading = 1; g_side_fade_t0 = now; }
+        float p = (float)(now - g_side_fade_t0) / 200.0f;
+        if (p >= 1.0f) { g_side_open = 0; g_side_fading = 0; g_side_alpha = 0.0f; }
+        else g_side_alpha = 1.0f - p;
+    }
+    g_side_hover = g_side_open ? side_menu_hit(g_mouse_x, g_mouse_y) : -1;
+
+    /* group 2: bottom toolbar; slides up from below (200 ms ease-out) when the
+       cursor enters the bottom strip, hides immediately on leave */
+    int in_bar = active && g_bar_n > 0 && g_mouse_y >= (float)g_bar_gy && g_mouse_y < (float)WIN_H;
+    if (in_bar) {
+        if (!g_bottom_hover) {
+            g_bottom_hover = 1;
+            g_bottom_anim = 1;
+            g_bottom_t0 = now;
+            g_bottom_off = (float)g_bar_h;
+        }
+        if (g_bottom_anim) {
+            float p = (float)(now - g_bottom_t0) / 200.0f;
+            if (p < 0) p = 0;
+            if (p > 1) p = 1;
+            float e = 1.0f - (1.0f - p) * (1.0f - p);
+            g_bottom_off = (float)g_bar_h * (1.0f - e);
+            if (p >= 1.0f) { g_bottom_anim = 0; g_bottom_off = 0.0f; }
+        }
+    } else {
+        g_bottom_hover = 0;
+        g_bottom_anim = 0;
+        g_bottom_off = (float)g_bar_h;
+    }
+}
+
+static int in_rect(float mx, float my, int x, int y, int w, int h) {
+    return mx >= x && mx <= x + w && my >= y && my <= y + h;
+}
+
+/* ------------------------------------------------------------------ */
+/* debug helpers: input injection (SIM_INPUT) and debug overlay        */
+/* ------------------------------------------------------------------ */
+static const char *mouse_btn_name(int b) {
+    switch (b) {
+    case SDL_BUTTON_LEFT: return "LEFT";
+    case SDL_BUTTON_MIDDLE: return "MIDDLE";
+    case SDL_BUTTON_RIGHT: return "RIGHT";
+    default: return "BTN";
+    }
+}
+
+static SDL_Keycode key_from_name(const char *s) {
+    if (!s || !*s) return SDLK_UNKNOWN;
+    if (!strcasecmp(s, "space")) return SDLK_SPACE;
+    if (!strcasecmp(s, "enter") || !strcasecmp(s, "return")) return SDLK_RETURN;
+    if (!strcasecmp(s, "esc") || !strcasecmp(s, "escape")) return SDLK_ESCAPE;
+    if (!strcasecmp(s, "up")) return SDLK_UP;
+    if (!strcasecmp(s, "down")) return SDLK_DOWN;
+    if (!strcasecmp(s, "left")) return SDLK_LEFT;
+    if (!strcasecmp(s, "right")) return SDLK_RIGHT;
+    if (!strcasecmp(s, "pageup")) return SDLK_PAGEUP;
+    if (!strcasecmp(s, "pagedown")) return SDLK_PAGEDOWN;
+    if (!strcasecmp(s, "home")) return SDLK_HOME;
+    if (!strcasecmp(s, "end")) return SDLK_END;
+    if (!strcasecmp(s, "delete") || !strcasecmp(s, "del")) return SDLK_DELETE;
+    if (!strcasecmp(s, "backspace")) return SDLK_BACKSPACE;
+    if (!strcasecmp(s, "tab")) return SDLK_TAB;
+    if (!strcasecmp(s, "f3")) return SDLK_F3;
+    if (s[1] == 0 && (unsigned char)s[0] > 0x20 && (unsigned char)s[0] < 0x7f) {
+        unsigned char c = (unsigned char)s[0];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        return (SDL_Keycode)c;
+    }
+    return SDLK_UNKNOWN;
+}
+
+typedef struct {
+    int kind;
+    float a, b;
+    uint64_t at;
+    int done;
+    char key[24];
+} InjEvent;
+enum { INJ_NONE = 0, INJ_MOVE, INJ_CLICK, INJ_RCLICK, INJ_MDOWN, INJ_MUP, INJ_KEY, INJ_WHEEL, INJ_QUIT };
+static InjEvent g_inj[512];
+static int g_inj_n;
+
+/* SIM_INPUT="move:320,180@200;click:320,180@600;key:SPACE@900;wheel:0,-1@1200;quit@2000" */
+static void parse_inject(const char *spec) {
+    if (!spec || !*spec) return;
+    char buf[16384];
+    snprintf(buf, sizeof(buf), "%s", spec);
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, ";", &save); tok && g_inj_n < 512;
+         tok = strtok_r(NULL, ";", &save)) {
+        while (*tok == ' ') tok++;
+        char *at = strchr(tok, '@');
+        uint64_t t = 0;
+        if (at) { *at = 0; t = (uint64_t)strtoull(at + 1, NULL, 10); }
+        InjEvent *ie = &g_inj[g_inj_n];
+        memset(ie, 0, sizeof(*ie));
+        ie->at = t;
+        if (!strncmp(tok, "key:", 4)) {
+            ie->kind = INJ_KEY;
+            snprintf(ie->key, sizeof(ie->key), "%s", tok + 4);
+        } else if (!strncmp(tok, "move:", 5)) {
+            ie->kind = INJ_MOVE;
+            if (sscanf(tok + 5, "%f,%f", &ie->a, &ie->b) != 2) continue;
+        } else if (!strncmp(tok, "rclick:", 7)) {
+            ie->kind = INJ_RCLICK;
+            if (sscanf(tok + 7, "%f,%f", &ie->a, &ie->b) != 2) continue;
+        } else if (!strncmp(tok, "click:", 6)) {
+            ie->kind = INJ_CLICK;
+            if (sscanf(tok + 6, "%f,%f", &ie->a, &ie->b) != 2) continue;
+        } else if (!strncmp(tok, "down:", 5)) {
+            ie->kind = INJ_MDOWN;
+            if (sscanf(tok + 5, "%f,%f", &ie->a, &ie->b) != 2) continue;
+        } else if (!strncmp(tok, "up:", 3)) {
+            ie->kind = INJ_MUP;
+            if (sscanf(tok + 3, "%f,%f", &ie->a, &ie->b) != 2) continue;
+        } else if (!strncmp(tok, "wheel:", 6)) {
+            ie->kind = INJ_WHEEL;
+            if (sscanf(tok + 6, "%f,%f", &ie->a, &ie->b) != 2) continue;
+        } else if (!strcmp(tok, "quit")) {
+            ie->kind = INJ_QUIT;
+        } else {
+            continue;
+        }
+        g_inj_n++;
+    }
+}
+
+static void logical_to_window(float lx, float ly, float *wx, float *wy) {
+    if (g_ren && SDL_RenderCoordinatesToWindow(g_ren, lx, ly, wx, wy)) return;
+    *wx = lx; *wy = ly;
+}
+
+/* SDL window pixel coordinates -> 1280x720 logical canvas coordinates
+   (accounts for window resizing and letterboxing) */
+static void event_to_logical(SDL_Event *e) {
+    float lx = 0, ly = 0;
+    if (!g_ren) return;
+    if (e->type == SDL_EVENT_MOUSE_MOTION) {
+        if (SDL_RenderCoordinatesFromWindow(g_ren, e->motion.x, e->motion.y, &lx, &ly)) {
+            e->motion.x = lx; e->motion.y = ly;
+        }
+    } else if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN || e->type == SDL_EVENT_MOUSE_BUTTON_UP) {
+        if (SDL_RenderCoordinatesFromWindow(g_ren, e->button.x, e->button.y, &lx, &ly)) {
+            e->button.x = lx; e->button.y = ly;
+        }
+    } else if (e->type == SDL_EVENT_MOUSE_WHEEL) {
+        if (SDL_RenderCoordinatesFromWindow(g_ren, e->wheel.mouse_x, e->wheel.mouse_y, &lx, &ly)) {
+            e->wheel.mouse_x = lx; e->wheel.mouse_y = ly;
+        }
+    }
+}
+
+static void inj_push_motion(float x, float y) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = SDL_EVENT_MOUSE_MOTION;
+    logical_to_window(x, y, &ev.motion.x, &ev.motion.y);
+    SDL_PushEvent(&ev);
+}
+
+static void inj_push_button(float x, float y, int btn, int down) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+    logical_to_window(x, y, &ev.button.x, &ev.button.y);
+    ev.button.button = (Uint8)btn;
+    ev.button.down = down ? true : false;
+    SDL_PushEvent(&ev);
+}
+
+static void inj_push_key(SDL_Keycode k, int down) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    ev.key.key = k;
+    ev.key.scancode = SDL_GetScancodeFromKey(k, NULL);
+    ev.key.down = down ? true : false;
+    SDL_PushEvent(&ev);
+}
+
+static void inj_push_wheel(float dx, float dy) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = SDL_EVENT_MOUSE_WHEEL;
+    ev.wheel.x = dx;
+    ev.wheel.y = dy;
+    logical_to_window(g_mouse_x, g_mouse_y, &ev.wheel.mouse_x, &ev.wheel.mouse_y);
+    SDL_PushEvent(&ev);
+}
+
+static void inject_pump(Uint64 now) {
+    for (int i = 0; i < g_inj_n; i++) {
+        InjEvent *ie = &g_inj[i];
+        if (ie->done || now < ie->at) continue;
+        ie->done = 1;
+        switch (ie->kind) {
+        case INJ_MOVE:
+            inj_push_motion(ie->a, ie->b);
+            break;
+        case INJ_CLICK:
+        case INJ_RCLICK: {
+            int btn = (ie->kind == INJ_CLICK) ? SDL_BUTTON_LEFT : SDL_BUTTON_RIGHT;
+            inj_push_motion(ie->a, ie->b);
+            inj_push_button(ie->a, ie->b, btn, 1);
+            inj_push_button(ie->a, ie->b, btn, 0);
+            break;
+        }
+        case INJ_MDOWN:
+            inj_push_motion(ie->a, ie->b);
+            inj_push_button(ie->a, ie->b, SDL_BUTTON_LEFT, 1);
+            break;
+        case INJ_MUP:
+            inj_push_button(ie->a, ie->b, SDL_BUTTON_LEFT, 0);
+            break;
+        case INJ_KEY: {
+            SDL_Keycode k = key_from_name(ie->key);
+            if (k != SDLK_UNKNOWN) {
+                inj_push_key(k, 1);
+                inj_push_key(k, 0);
+            }
+            break;
+        }
+        case INJ_WHEEL:
+            inj_push_wheel(ie->a, ie->b);
+            break;
+        case INJ_QUIT: {
+            SDL_Event q;
+            SDL_zero(q);
+            q.type = SDL_EVENT_QUIT;
+            SDL_PushEvent(&q);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
+/* G40/0x3c provisional EXTRAs gallery page renderer (view script):
+   full-page asset (page_on preferred) + nav text fallback if asset missing. */
+/* G40/0x3c / 0x46 CG GALLERY page renderer (layout/rules reversed from the
+   2016 exe 0x440220 / 0x43f9c0 and verified frame-by-frame against the
+   Lutris gallery recording):
+     - page base asset = script asset[2] (cgmodeXX, all thumbnails greyscale);
+       script asset[3] (cgmodeXX_on) supplies colour/highlight crops.
+     - type 10 cells (180x104 rect from G40/0x46 names list):
+         seen = names present in seen CG table ([HCG]); total = names count
+         seen == 0            -> draw script asset[0] (nodata, opaque) over cell
+         0 < seen < total     -> draw script asset[1] (incomplete alpha overlay)
+         hover && seen > 0    -> colour crop of cgmodeXX_on at cell rect first
+         count label "%2d/%2d" (VIEW_GRAPHIC_COUNT xoff/yoff/font/colour)
+     - type 1 nav buttons (PREVIOUS/RETURN/NEXT): hover -> bright crop from
+       cgmodeXX_on at the item rect.
+     - 達成率 number: floor(seen CG / total [HCG] * 100) printed "%3d" using
+       sys_number digit cells (VIEW_CG_PERCENT x,y; VIEW_NUMBER_SIZE w,h);
+       label and % sign are baked in the page asset. */
+static void draw_gallery(void) {
+    if (!vm_gallery_active()) return;
+    const char *base_n = vm_gallery_asset(2);
+    const char *on_n = vm_gallery_asset(3);
+    const char *nodata_n = vm_gallery_asset(0);
+    const char *inc_n = vm_gallery_asset(1);
+    UiTex *base = (base_n && base_n[0]) ? ui_tex_get(g_ren, base_n, 0) : NULL;
+    if (base && base->tex) {
+        ui_draw_crop(base, 0.0f, 0.0f, (float)base->w, (float)base->h,
+                     0.0f, 0.0f, (float)base->w, (float)base->h);
+    } else {
+        SDL_SetRenderDrawColor(g_ren, 14, 14, 18, 255);
+        SDL_FRect full = {0, 0, (float)WIN_W, (float)WIN_H};
+        SDL_RenderFillRect(g_ren, &full);
+    }
+    UiTex *on = (on_n && on_n[0]) ? ui_tex_get(g_ren, on_n, 0) : NULL;
+    UiTex *nd = (nodata_n && nodata_n[0]) ? ui_tex_get(g_ren, nodata_n, 0) : NULL;
+    UiTex *ic = (inc_n && inc_n[0]) ? ui_tex_get(g_ren, inc_n, 0) : NULL;
+    int n = vm_gallery_count();
+    for (int i = 0; i < n; i++) {
+        int tp = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        char nm[1400] = "";
+        if (!vm_gallery_item(i, &tp, &x1, &y1, &x2, &y2, nm, sizeof(nm))) continue;
+        int w = x2 - x1, h = y2 - y1;
+        if (w <= 0 || h <= 0 || tp == 2) continue;
+        int hov = g_mouse_x >= (float)x1 && g_mouse_x < (float)(x1 + w) &&
+                  g_mouse_y >= (float)y1 && g_mouse_y < (float)(y1 + h);
+        if (tp == 10) {
+            int seen = 0, total = 0;
+            vm_gallery_counts(i, &seen, &total);
+            if (hov && seen > 0 && on && on->tex)
+                ui_draw_crop(on, (float)x1, (float)y1, (float)w, (float)h,
+                             (float)x1, (float)y1, (float)w, (float)h);
+            if (seen == 0) {
+                if (nd && nd->tex)
+                    ui_draw_crop(nd, 0.0f, 0.0f, (float)nd->w, (float)nd->h,
+                                 (float)x1, (float)y1, (float)w, (float)h);
+            } else if (seen < total && ic && ic->tex) {
+                ui_draw_crop(ic, 0.0f, 0.0f, (float)ic->w, (float)ic->h,
+                             (float)x1, (float)y1, (float)w, (float)h);
+            }
+            char lab[32];
+            snprintf(lab, sizeof(lab), "%2d/%2d", seen, total);
+            unsigned c = g_vcfg.count_color;
+            SDL_Color col = { (Uint8)((c >> 16) & 0xff), (Uint8)((c >> 8) & 0xff),
+                              (Uint8)(c & 0xff), 255 };
+            draw_text_font(g_font_gal, lab,
+                           (float)(x1 + g_vcfg.count_xoff),
+                           (float)(y1 + g_vcfg.count_yoff), col);
+        } else if (tp == 1) {
+            if (hov && on && on->tex)
+                ui_draw_crop(on, (float)x1, (float)y1, (float)w, (float)h,
+                             (float)x1, (float)y1, (float)w, (float)h);
+        }
+    }
+    /* completion percentage drawn with the sys_number 0-9 digit atlas */
+    int pct = vm_cg_percent();
+    if (pct < 0) pct = 0;
+    if (pct > 999) pct = 999;
+    UiTex *num = ui_tex_get(g_ren, "sys_number", 0);
+    if (num && num->tex) {
+        char pb[8];
+        snprintf(pb, sizeof(pb), "%3d", pct);
+        int nw = g_vcfg.num_w, nh = g_vcfg.num_h;
+        for (int i = 0; i < 3 && pb[i]; i++) {
+            if (pb[i] < '0' || pb[i] > '9') continue;
+            int d = pb[i] - '0';
+            float sx = (float)(d * 20);
+            float sw = 20.0f;
+            if (sx + sw > (float)num->w) sw = (float)num->w - sx;
+            if (sw <= 0) continue;
+            ui_draw_crop(num, sx, 0.0f, sw, 26.0f,
+                         (float)(g_vcfg.pct_x + i * nw), (float)g_vcfg.pct_y,
+                         (float)nw * sw / 20.0f, (float)nh);
+        }
+    }
+}
+
+static void draw_vm_overlays(int hide_hud, int hide_icons, int hide_time) {
+    /* G20/0x1f4 / 0x1f5: TIME HUD banner (time_1_x_y) anchored top-left
+       (logo + action counter + item circles); hidden by the modal status
+       overlay (EV_STATUS) which shows only the scene + silhouettes */
+    const char *tn = vm_time_name();
+    UiTex *tt = NULL;
+    if (!hide_time && vm_time_show() && tn && tn[0]) {
+        tt = ui_tex_get(g_ren, tn, 0);
+        if (tt && tt->tex)
+            ui_draw_scaled(tt, (float)tt->px, (float)tt->pt,
+                           (float)tt->w, (float)tt->h);
+    }
+    /* G20/0x1ff / 0x200: stamina gauge (精力ゲージ), value 0..100 from the
+       named variable ($glo040).  Verified against the real map capture:
+       frame at (253,54) from map_button (200,0,323,46); pink fill strip
+       (200,46,261,14) clipped to round(261*val/100) placed at (302,78). */
+    if (vm_glow_show() && !hide_hud) {
+        /* displayed value may be mid-tween (G20/0x200 animates over 2 s) */
+        float val = vm_glow_value_f();
+        if (val < 0.0f) val = 0.0f;
+        if (val > 100.0f) val = 100.0f;
+        UiTex *ms = ui_tex_get(g_ren, "map_button", 0);
+        if (ms && ms->tex) {
+            ui_draw_crop(ms, 200.0f, 0.0f, 323.0f, 46.0f,
+                         253.0f, 54.0f, 323.0f, 46.0f);
+            int fw = (int)(val * 0.01f * 261.0f + 0.5f);
+            if (fw > 261) fw = 261;
+            if (fw > 0)
+                ui_draw_crop(ms, 200.0f, 46.0f, (float)fw, 14.0f,
+                             302.0f, 78.0f, (float)fw, 14.0f);
+        }
+    }
+    /* persistent map HUD buttons added by G50/0xca/cb (UseItem) and
+       0xcc/cd (status): 100x100 cells of map_button, states at y=0/100/200;
+       active look is the yellow-outlined row 1, hover/pressed row 2. */
+    if (!hide_hud && !hide_icons) {
+        UiTex *ms = NULL;
+        for (int wi = 0; wi < 2; wi++) {
+            if (!vm_hud_show(wi)) continue;
+            int bx = 0, by = 0, bw = 0, bh = 0;
+            if (!vm_hud_rect(wi, &bx, &by, &bw, &bh) || bw <= 0 || bh <= 0) continue;
+            if (!ms) ms = ui_tex_get(g_ren, "map_button", 0);
+            if (!ms || !ms->tex) break;
+            int hov = g_mouse_x >= (float)bx && g_mouse_x < (float)(bx + bw) &&
+                      g_mouse_y >= (float)by && g_mouse_y < (float)(by + bh);
+            int st = hov ? 2 : 1;
+            float sx = (float)(wi == 0 ? 0 : 100);
+            float sy = (float)(st * 100);
+            if (sy + (float)bh > (float)ms->h) sy = 0.0f;
+            ui_draw_crop(ms, sx, sy, (float)bw, (float)bh,
+                         (float)bx, (float)by, (float)bw, (float)bh);
+        }
+    }
+    /* G20/0x1fe: EFX overlay image (e.g. Ecs_Navi_001..005) top-left */
+    const char *ef = vm_efx_name();
+    if (ef && ef[0]) {
+        UiTex *et = ui_tex_get(g_ren, ef, 0);
+        if (et && et->tex)
+            ui_draw_scaled(et, (float)et->px, (float)et->pt,
+                           (float)et->w, (float)et->h);
+    }
+}
+
+/* persistent HUD UseItem(0)/status(1) buttons visible & clickable while
+   the map HUD is shown outside menus (G50/0xca..0xcd; scripts 90_MAP00). */
+static int g_hud_press = -1;
+static int hud_button_hit(float mx, float my, const Event *ev, int have) {
+    if (g_sl_open || g_sys_open || g_log_open || g_text_hidden) return -1;
+    if (have && ev && (ev->type == EV_TEXT || ev->type == EV_STATUS || ev->type == EV_CHOICE))
+        return -1; /* hidden with text / while a modal screen is up */
+    if (have && ev && ev->type == EV_MENU && menu_has_special()) return -1;
+    for (int wi = 0; wi < 2; wi++) {
+        if (!vm_hud_show(wi)) continue;
+        int bx = 0, by = 0, bw = 0, bh = 0;
+        if (!vm_hud_rect(wi, &bx, &by, &bw, &bh) || bw <= 0 || bh <= 0) continue;
+        if (mx >= (float)bx && mx <= (float)(bx + bw) &&
+            my >= (float)by && my <= (float)(by + bh)) return wi;
+    }
+    return -1;
+}
+
+static void draw_flash_overlay(void) {
+    float r = 1, g = 1, b = 1, a = 0;
+    if (!vm_flash_get(&r, &g, &b, &a)) return;
+    if (a <= 0.001f) return;
+    SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(g_ren, (Uint8)(r * 255.0f), (Uint8)(g * 255.0f),
+                           (Uint8)(b * 255.0f), (Uint8)(a * 255.0f));
+    SDL_FRect full = { 0, 0, (float)WIN_W, (float)WIN_H };
+    SDL_RenderFillRect(g_ren, &full);
+}
+
+/* official scene chunk6 +0x4c/+0x50 / record +0x21 xoff need the sprite
+   canvas size; exe 0x41a2f0 reads it from the character/sprite table. */
+static void asset_size_cb(const char *name, int *w, int *h) {
+    *w = 0; *h = 0;
+    if (!name || !name[0] || !g_ren) return;
+    if (strncmp(name, "fm_", 3) == 0) {
+        char layers[4][64];
+        int nl = ui_chara_layers(name, layers);
+        if (nl > 0) {
+            UiTex *t = ui_tex_get(g_ren, layers[0], 0);
+            if (t && t->tex) {
+                *w = t->cw > 0 ? t->cw : t->w;
+                *h = t->ch > 0 ? t->ch : t->h;
+                return;
+            }
+        }
+    }
+    UiTex *t = ui_tex_get(g_ren, name, 0);
+    if (t && t->tex) {
+        *w = t->cw > 0 ? t->cw : t->w;
+        *h = t->ch > 0 ? t->ch : t->h;
+    }
+}
+
+int main(int argc, char **argv) {
+    const char *pac = argc > 1 ? argv[1] : "srp.pac";
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+        return 1;
+    }
+    dbg_init();
+    SDL_Window *win = SDL_CreateWindow("Meikoku Gakuen - Tmr-Hiro ADV simulator",
+                                       WIN_W, WIN_H, SDL_WINDOW_RESIZABLE);
+    if (!win) return 1;
+    g_win = win;
+    g_ren = SDL_CreateRenderer(win, NULL);
+    if (!g_ren) return 1;
+    SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderLogicalPresentation(g_ren, WIN_W, WIN_H, SDL_LOGICAL_PRESENTATION_LETTERBOX);
+    g_frame_tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888,
+                                    SDL_TEXTUREACCESS_TARGET, WIN_W, WIN_H);
+    if (!g_frame_tex) { fprintf(stderr, "frame target failed\n"); return 1; }
+    if (!TTF_Init()) return 1;
+    if (!cfg_init(pac)) { fprintf(stderr, "config trailer not found in %s\n", pac); return 1; }
+    load_system_cfg();
+    load_menu_cfg();
+    init_save_dir(pac);
+    settings_load();
+    display_apply();
+    load_bar_buttons();
+    load_side_buttons();
+    load_persistent_buttons();
+    load_mapmenu_cfg();
+    if (!load_fonts()) { fprintf(stderr, "no CJK font\n"); return 1; }
+    if (!vm_init(pac)) { fprintf(stderr, "vm_init failed\n"); return 1; }
+    { const char *sw = getenv("SIM_WIN_STYLE"); if (sw && *sw) vm_set_win_style(atoi(sw)); }
+    vm_set_info_cb(push_toast);
+    vm_set_capture_cb(on_vm_capture);
+    vm_set_asset_size_cb(asset_size_cb);
+    audio_init(pac);
+    vm_set_sound_cb(audio_on_sound);
+    vm_set_sys_cb(on_sys_action);
+    vm_set_trace_cb(dbg_trace);
+    parse_inject(getenv("SIM_INPUT"));
+    const char *entry = argc > 2 ? argv[2] : "start";
+    if (!vm_set_entry(entry)) { fprintf(stderr, "no entry\n"); return 1; }
+
+    Event ev;
+    memset(&ev, 0, sizeof(ev));
+    int have = 0;
+    int sel = 0;
+    int running = 1;
+    int auto_mode = getenv("SIM_AUTO") ? 1 : 0;
+    int skip_mode = 0;
+    settings_recalc_auto();
+    Uint64 ev_time = 0;
+    int want_advance = 0;
+    int want_choice = -1;
+    int want_menu = -1;
+
+    while (running) {
+        SDL_Event e;
+        ui_tex_frame_tick();
+        if (g_inj_n) inject_pump(SDL_GetTicks());
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                e.type == SDL_EVENT_MOUSE_BUTTON_UP || e.type == SDL_EVENT_MOUSE_WHEEL)
+                event_to_logical(&e);
+            switch (e.type) {
+            case SDL_EVENT_KEY_DOWN:
+                dbg_input("KEY   %-10s DOWN%s", SDL_GetKeyName(e.key.key), e.key.repeat ? " (rep)" : "");
+                break;
+            case SDL_EVENT_KEY_UP:
+                dbg_input("KEY   %-10s UP", SDL_GetKeyName(e.key.key));
+                break;
+            case SDL_EVENT_MOUSE_MOTION:
+                g_mouse_x = e.motion.x;
+                g_mouse_y = e.motion.y;
+                break;
+            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                g_mouse_x = e.button.x; g_mouse_y = e.button.y;
+                g_mouse_down = 1;
+                dbg_input("MOUSE %-6s DOWN @ (%.0f, %.0f)", mouse_btn_name(e.button.button), e.button.x, e.button.y);
+                dbg_click(e.button.x, e.button.y, e.button.button);
+                break;
+            case SDL_EVENT_MOUSE_BUTTON_UP:
+                g_mouse_x = e.button.x; g_mouse_y = e.button.y;
+                g_mouse_down = 0;
+                g_side_pressed = 0;
+                dbg_input("MOUSE %-6s UP   @ (%.0f, %.0f)", mouse_btn_name(e.button.button), e.button.x, e.button.y);
+                if (g_ptb_press >= 0) {
+                    int pi = g_ptb_press;
+                    g_ptb_press = -1;
+                    if (e.button.button == SDL_BUTTON_LEFT &&
+                        ptb_hit(e.button.x, e.button.y) == pi &&
+                        ext_twb_allowed(&ev, have)) {
+                        twb_action(g_ptb_btns[pi].action, &ev, &have, &sel,
+                                   &auto_mode, &skip_mode, &ev_time, SDL_GetTicks());
+                    }
+                    break;
+                }
+                if (g_top_in_strip) {
+                    int pi = g_top_press;
+                    g_top_press = -1;
+                    g_top_in_strip = 0;
+                    if (e.button.button == SDL_BUTTON_LEFT && pi >= 0 &&
+                        top_hover_hit(e.button.x, e.button.y) == pi &&
+                        e.button.y < (float)g_top_h && ext_twb_allowed(&ev, have)) {
+                        twb_action(g_top_btns[pi].action, &ev, &have, &sel,
+                                   &auto_mode, &skip_mode, &ev_time, SDL_GetTicks());
+                    }
+                    break;
+                }
+                if (g_hud_press >= 0) {
+                    if (e.button.button == SDL_BUTTON_LEFT &&
+                        hud_button_hit(e.button.x, e.button.y, &ev, have) == g_hud_press) {
+                        const char *sc = (g_hud_press == 0) ? "miniscenario2"
+                                                            : "miniscenario3";
+                        if (vm_call_script(sc)) {
+                            if (g_hud_press == 1 && have && ev.type == EV_WAIT) {
+                                g_stat_ret.valid = 1;
+                                g_stat_ret.ev = ev;
+                                g_stat_ret.have = have;
+                                {
+                                    Uint64 tn = SDL_GetTicks();
+                                    g_stat_ret.wait_remain = (g_wait_until > tn) ? (g_wait_until - tn) : 0;
+                                }
+                            } else {
+                                g_stat_ret.valid = 0;
+                            }
+                            have = 0; sel = 0; skip_mode = 0; want_advance = 0;
+                            g_um_hover = -1; g_menu_press = -1; g_choice_press = -1;
+                        }
+                    }
+                    g_hud_press = -1;
+                    break;
+                }
+                if (g_mmb_press >= 0) {
+                    if (e.button.button == SDL_BUTTON_LEFT) {
+                        int ok = mapmenu_title_active(&ev, have) &&
+                                 e.button.y < (float)g_mmb_h;
+                        int mi = ok ? mapmenu_hit(e.button.x, e.button.y) : -1;
+                        if (mi == g_mmb_press)
+                            mapmenu_activate(g_mmb_btns[mi].action);
+                    }
+                    g_mmb_press = -1;
+                    break;
+                }
+                if (have && ev.type == EV_CHOICE && g_choice_press >= 0) {
+                    for (int i = 0; i < g_n_choice_rects; i++) {
+                        SDL_FRect r = g_choice_rects[i];
+                        if (i == g_choice_press && e.button.x >= r.x && e.button.x <= r.x + r.w &&
+                            e.button.y >= r.y && e.button.y <= r.y + r.h)
+                            want_choice = i;
+                    }
+                    g_choice_press = -1;
+                }
+                if (have && ev.type == EV_MENU && g_menu_press >= 0) {
+                    if (e.button.button == SDL_BUTTON_LEFT &&
+                        menu_hit(e.button.x, e.button.y) == g_menu_press)
+                        want_menu = g_menu_press;
+                    g_menu_press = -1;
+                }
+                break;
+            case SDL_EVENT_MOUSE_WHEEL:
+                g_mouse_x = e.wheel.mouse_x; g_mouse_y = e.wheel.mouse_y;
+                dbg_input("WHEEL %+.1f @ (%.0f, %.0f)", (double)e.wheel.y, e.wheel.mouse_x, e.wheel.mouse_y);
+                break;
+            case SDL_EVENT_QUIT:
+                dbg_input("WINDOW QUIT");
+                break;
+            default:
+                break;
+            }
+            if (e.type == SDL_EVENT_QUIT) { running = 0; continue; }
+            if (e.type == SDL_EVENT_KEY_DOWN) {
+                SDL_Keycode k = e.key.key;
+                if (g_sl_open) {
+                    int cols = 2, rows = 5;
+                    if (g_sl_del_dialog) {
+                        if (k == SDLK_ESCAPE) { g_sl_del_dialog = 0; g_sl_del_id = 0; }
+                        continue;
+                    }
+                    if (k == SDLK_ESCAPE) {
+                        if (g_sl_del_armed) g_sl_del_armed = 0;
+                        else slot_ui_close();
+                        continue;
+                    }
+                    if (g_sl_closing || g_sl_alpha < 0.75f) continue;
+                    if (k == SDLK_UP) { if (g_sl_cursor >= cols) g_sl_cursor -= cols; continue; }
+                    if (k == SDLK_DOWN) { if (g_sl_cursor + cols < cols * rows) g_sl_cursor += cols; else if (g_sl_cursor + cols < 10) g_sl_cursor += cols; continue; }
+                    if (k == SDLK_LEFT) { if (g_sl_cursor % cols > 0) g_sl_cursor--; continue; }
+                    if (k == SDLK_RIGHT) { if ((g_sl_cursor % cols) + 1 < cols && g_sl_cursor + 1 < 10) g_sl_cursor++; continue; }
+                    if (k == SDLK_PAGEUP) { g_sl_auto = 0; if (g_sl_page > 0) g_sl_page--; g_sl_cursor = 0; slots_reload(); continue; }
+                    if (k == SDLK_PAGEDOWN) { g_sl_auto = 0; if (g_sl_page + 1 < 10) g_sl_page++; g_sl_cursor = 0; slots_reload(); continue; }
+                    if (k == SDLK_DELETE || k == SDLK_BACKSPACE) { slot_delete_ask(g_sl_cursor); continue; }
+                    if (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE) {
+                        slot_ui_activate(g_sl_cursor, &ev, &have, &sel, &auto_mode, &skip_mode, &ev_time);
+                        continue;
+                    }
+                    continue;
+                }
+                if (g_sys_open) {
+                    if (k == SDLK_ESCAPE || k == SDLK_S) { g_sys_open = 0; continue; }
+                    if (k == SDLK_UP) { g_sys_page--; if (g_sys_page < 1) g_sys_page = g_sys_max; continue; }
+                    if (k == SDLK_DOWN) { g_sys_page++; if (g_sys_page > g_sys_max) g_sys_page = 1; continue; }
+                    continue;
+                }
+                if (g_log_open) {
+                    int mp = log_max_page();
+                    if (k == SDLK_ESCAPE || k == SDLK_L || k == SDLK_BACKSPACE) { g_log_open = 0; continue; }
+                    if (k == SDLK_UP || k == SDLK_PAGEUP) { if (g_log_page < mp) g_log_page++; continue; }
+                    if (k == SDLK_DOWN || k == SDLK_PAGEDOWN) { if (g_log_page > 0) g_log_page--; continue; }
+                    if (k == SDLK_HOME) { g_log_page = mp; continue; }
+                    if (k == SDLK_END) { g_log_page = 0; continue; }
+                    continue;
+                }
+                if (k == SDLK_L) { g_log_open = 1; g_log_page = 0; continue; }
+                if (have && ev.type == EV_STATUS) {
+                    /* status overlay: ESC dismisses, other keys ignored */
+                    if (k == SDLK_ESCAPE) status_overlay_dismiss(&ev, &have, &sel);
+                    continue;
+                }
+                if (g_text_hidden) {
+                    if (k == SDLK_SPACE || k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_ESCAPE) {
+                        g_text_hidden = 0; continue;
+                    }
+                }
+                if (k == SDLK_S) { g_sys_open = 1; continue; }
+                if (k == SDLK_ESCAPE) running = 0;
+                else if (k == SDLK_A) { auto_mode = !auto_mode; if (auto_mode) skip_mode = 0; }
+                else if (k == SDLK_UP && have && ev.type == EV_CHOICE && sel > 0) sel--;
+                else if (k == SDLK_DOWN && have && ev.type == EV_CHOICE && sel + 1 < ev.nopts) sel++;
+                else if (k == SDLK_SPACE || k == SDLK_RETURN || k == SDLK_KP_ENTER) {
+                    if (have && ev.type == EV_TEXT) want_advance = 1;
+                    else if (have && ev.type == EV_CHOICE) want_choice = sel;
+                    else if (have && ev.type == EV_MENU) want_menu = sel;
+                }
+            }
+            if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                float mx = e.button.x, my = e.button.y;
+                if (g_sl_open) {
+                    if (e.button.button == SDL_BUTTON_RIGHT) {
+                        if (g_sl_del_dialog) { g_sl_del_dialog = 0; g_sl_del_id = 0; }
+                        else if (g_sl_del_armed) g_sl_del_armed = 0;
+                        else slot_ui_close();
+                        continue;
+                    }
+                    if (g_sl_closing || g_sl_alpha < 0.75f) continue;
+                    slot_ui_click(mx, my, &ev, &have, &sel, &auto_mode, &skip_mode, &ev_time);
+                    continue;
+                }
+                if (g_sys_open) { system_click(mx, my); continue; }
+                if (g_log_open) {
+                    if (e.button.button == SDL_BUTTON_RIGHT) { g_log_open = 0; continue; }
+                    int rx = cfg_int("BACKLOG", "BACKLOG_RETURN_POS", 915);
+                    /* BACKLOG_RETURN_POS=x,y,?,...,w,h: accept the configured
+                       anchor plus a reasonable hit box */
+                    if (in_rect(mx, my, rx, 653, 170, 56) || my > 645) { g_log_open = 0; continue; }
+                    continue;
+                }
+                if (g_text_hidden) { g_text_hidden = 0; continue; }
+                if (have && ev.type == EV_STATUS) {
+                    /* status (侵食度) overlay is modal: only right-click
+                       dismisses it, left clicks are swallowed */
+                    if (e.button.button == SDL_BUTTON_RIGHT) {
+                        want_advance = 0;
+                        status_overlay_dismiss(&ev, &have, &sel);
+                    }
+                    continue;
+                }
+                if (vm_gallery_active()) {
+                    if (e.button.button == SDL_BUTTON_LEFT && vm_gallery_click(mx, my)) {
+                        have = 0; want_advance = 0;
+                    }
+                    continue;
+                }
+                /* title top [MAPMENU] bar: consume clicks inside the top strip */
+                if (e.button.button == SDL_BUTTON_LEFT && my < (float)g_mmb_h &&
+                    mapmenu_title_active(&ev, have)) {
+                    g_mmb_press = mapmenu_hit(mx, my);
+                    continue;
+                }
+                int ui_handled = 0;
+                if (e.button.button == SDL_BUTTON_LEFT && g_ptb_n > 0 &&
+                    ext_twb_allowed(&ev, have)) {
+                    int pi = ptb_hit(mx, my);
+                    if (pi >= 0) { g_ptb_press = pi; ui_handled = 1; }
+                }
+                if (!ui_handled && e.button.button == SDL_BUTTON_LEFT && g_top_n > 0 &&
+                    ext_twb_allowed(&ev, have) && my < (float)g_top_h) {
+                    g_top_press = top_hover_hit(mx, my);
+                    g_top_in_strip = 1;
+                    ui_handled = 1;
+                }
+                if (!ui_handled && e.button.button == SDL_BUTTON_LEFT && !g_side_open) {
+                    int hw = hud_button_hit(mx, my, &ev, have);
+                    if (hw >= 0) { g_hud_press = hw; ui_handled = 1; }
+                }
+                if (ui_handled) {
+                    /* HUD UseItem/status pressed; trigger on release */
+                } else if (g_side_open && mx >= (float)g_side_gx) {
+                    if (e.button.button == SDL_BUTTON_RIGHT) { side_menu_close_immediate(); continue; }
+                    g_side_hover = side_menu_hit(mx, my);
+                    g_side_pressed = 1;
+                    side_menu_click();
+                    ui_handled = 1;
+                } else if (have && (ev.type == EV_TEXT || ev.type == EV_CHOICE ||
+                                    ev.type == EV_MENU || ev.type == EV_WAIT)) {
+                    for (int bi = 0; bi < g_bar_n; bi++) {
+                        BarBtn *b = &g_bar_btns[bi];
+                        float by = (float)b->y + g_bottom_off;
+                        if (mx >= b->x && mx <= b->x + b->w &&
+                            my >= by && my <= by + b->h) {
+                            ui_action(b->action, &ev, &have, &sel, &auto_mode,
+                                      &skip_mode, &ev_time, SDL_GetTicks());
+                            ui_handled = 1;
+                            break;
+                        }
+                    }
+                }
+                if (ui_handled) {
+                    /* handled by configured TWB button */
+                } else if (have && ev.type == EV_TEXT) { skip_mode = 0; want_advance = 1; }
+                else if (have && ev.type == EV_CHOICE) {
+                    for (int i = 0; i < g_n_choice_rects; i++) {
+                        SDL_FRect r = g_choice_rects[i];
+                        if (mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h)
+                            g_choice_press = i;
+                    }
+                } else if (have && ev.type == EV_MENU) {
+                    if (e.button.button == SDL_BUTTON_RIGHT) {
+                        /* right-click cancels the script menu via the
+                           G10/0x34 0x3010 fallback label (item bar -> return999) */
+                        g_menu_press = -1;
+                        if (vm_menu_back()) {
+                            have = 0; sel = 0; g_um_hover = -1; want_menu = -1;
+                            ui_handled = 1;
+                        }
+                    } else if (e.button.button == SDL_BUTTON_LEFT) {
+                        int hi = menu_hit(mx, my);
+                        if (hi >= 0) g_menu_press = hi;
+                    }
+                }
+            } else if (e.type == SDL_EVENT_MOUSE_MOTION) {
+                if (g_sl_open) { slot_ui_hover(e.motion.x, e.motion.y); continue; }
+                if (have && ev.type == EV_CHOICE) {
+                    float mx = e.motion.x, my = e.motion.y;
+                    for (int i = 0; i < g_n_choice_rects; i++) {
+                        SDL_FRect r = g_choice_rects[i];
+                        if (mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h)
+                            sel = i;
+                    }
+                } else if (have && ev.type == EV_MENU) {
+                    int hi = menu_hit(e.motion.x, e.motion.y);
+                    if (hi >= 0 && hi != g_um_hover) {
+                        MenuItemView it;
+                        if (vm_menu_view_get(hi, &it) && it.hover_se[0])
+                            audio_on_sound(SND_SE_PLAY, it.hover_se, 0);
+                        g_um_hover = hi;
+                    } else if (hi < 0) {
+                        g_um_hover = -1;
+                    }
+                }
+            } else if (e.type == SDL_EVENT_MOUSE_WHEEL && g_sl_open) {
+                g_sl_auto = 0;
+                if (e.wheel.y > 0 && g_sl_page + 1 < 10) { g_sl_page++; g_sl_cursor = 0; slots_reload(); }
+                else if (e.wheel.y < 0 && g_sl_page > 0) { g_sl_page--; g_sl_cursor = 0; slots_reload(); }
+            } else if (e.type == SDL_EVENT_MOUSE_WHEEL && g_log_open) {
+                int mp = log_max_page();
+                if (e.wheel.y > 0 && g_log_page < mp) g_log_page++;
+                else if (e.wheel.y < 0 && g_log_page > 0) g_log_page--;
+            }
+        }
+
+        if (g_want_exit) break;
+        if (g_want_title) {
+            g_want_title = 0;
+            g_mmb_press = -1;
+            g_hud_press = -1;
+            have = 0;
+            sel = 0;
+            skip_mode = 0;
+            auto_mode = 0;
+            audio_on_sound(SND_BGM_STOP, NULL, 0);
+            vm_set_entry("start");
+            g_shown_bg[0] = 0;
+            g_bgtex = NULL;
+            g_bg_kind = 0; g_trans_type = 0; g_fx_shown[0] = 0;
+            g_log_n = 0; g_log_page = 0;
+        }
+        {
+            int wx = 0, wy = 0;
+            if (vm_take_cursor_warp(&wx, &wy)) {
+                g_mouse_x = (float)wx; g_mouse_y = (float)wy;
+                if (g_win) {
+                    float px = 0, py = 0;
+                    logical_to_window(g_mouse_x, g_mouse_y, &px, &py);
+                    SDL_WarpMouseInWindow(g_win, px, py);
+                }
+            }
+        }
+        Uint64 now = SDL_GetTicks();
+        audio_pump();
+        slot_ui_update(now);
+        {
+            /* edge menus (right side SAVE/LOAD..., bottom toolbar) work on
+               every interactive screen including the map HUD (EV_WAIT);
+               only title / modal / floating panels disable them */
+            int ui_active = have && (ev.type == EV_TEXT || ev.type == EV_CHOICE ||
+                                     ev.type == EV_MENU || ev.type == EV_WAIT) &&
+                            !g_text_hidden &&
+                            !g_log_open && !g_sl_open && !g_sys_open &&
+                            !title_menu_state(&ev, have) && !vm_gallery_active();
+            ui_groups_update(ui_active, now);
+        }
+        {
+            static int qs_done = 0, ql_done = 0, sk_done = 0;
+            const char *dv;
+            if (!qs_done && (dv = getenv("SIM_QSAVE_AT")) && now >= (Uint64)strtoull(dv, NULL, 10)) {
+                qs_done = 1;
+                ui_action("QSAVE", &ev, &have, &sel, &auto_mode, &skip_mode, &ev_time, now);
+            }
+            if (!ql_done && (dv = getenv("SIM_QLOAD_AT")) && now >= (Uint64)strtoull(dv, NULL, 10)) {
+                ql_done = 1;
+                ui_action("QLOAD", &ev, &have, &sel, &auto_mode, &skip_mode, &ev_time, now);
+            }
+            if (!sk_done && (dv = getenv("SIM_SKIP_AT")) && now >= (Uint64)strtoull(dv, NULL, 10)) {
+                sk_done = 1;
+                ui_action("SKIP", &ev, &have, &sel, &auto_mode, &skip_mode, &ev_time, now);
+            }
+            static int lg_done = 0;
+            if (!lg_done && (dv = getenv("SIM_BACKLOG_AT")) && now >= (Uint64)strtoull(dv, NULL, 10)) {
+                lg_done = 1;
+                ui_action("BACKLOG", &ev, &have, &sel, &auto_mode, &skip_mode, &ev_time, now);
+            }
+            static int slo_done = 0, slc_done = 0;
+            const char *slo = getenv("SIM_SL_OPEN");
+            if (!slo_done && slo && *slo && now >= (Uint64)strtoull(getenv("SIM_SL_OPEN_AT") ? getenv("SIM_SL_OPEN_AT") : "300", NULL, 10)) {
+                slot_ui_open(atoi(slo));
+                slo_done = 1;
+            }
+            const char *slc = getenv("SIM_SL_CLICK");
+            if (!slc_done && slc && g_sl_open && now >= (Uint64)strtoull(getenv("SIM_SL_CLICK_AT") ? getenv("SIM_SL_CLICK_AT") : "500", NULL, 10)) {
+                float cx = 0, cy = 0;
+                if (sscanf(slc, "%f,%f", &cx, &cy) == 2)
+                    slot_ui_click(cx, cy, &ev, &have, &sel, &auto_mode, &skip_mode, &ev_time);
+                slc_done = 1;
+            }
+            static int sy_done = 0;
+            const char *sc = getenv("SIM_SYS_CLICK");
+            if (!sy_done && g_sys_open && sc && now >= (Uint64)strtoull(getenv("SIM_SYS_CLICK_AT") ? getenv("SIM_SYS_CLICK_AT") : "200", NULL, 10)) {
+                float cx = 0, cy = 0;
+                if (sscanf(sc, "%f,%f", &cx, &cy) == 2) system_click(cx, cy);
+                sy_done = 1;
+            }
+        }
+        if (have && ev.type == EV_WAIT) {
+            if (want_advance || skip_mode || now >= g_wait_until) {
+                want_advance = 0;
+                have = 0;
+            }
+        }
+        if (have && ev.type == EV_CHOICE && want_choice >= 0) {
+            vm_choose(want_choice);
+            want_choice = -1;
+            have = 0;
+        }
+        if (have && ev.type == EV_CHOICE && auto_mode && now - ev_time > 700) {
+            vm_choose(0);
+            have = 0;
+        }
+        if (have && ev.type == EV_MENU && want_menu >= 0) {
+            int mi = want_menu;
+            want_menu = -1;
+            MenuItemView it;
+            int ok = 0;
+            if (vm_menu_view_get(mi, &it)) {
+                if (it.click_se[0]) audio_on_sound(SND_SE_PLAY, it.click_se, 0);
+                int cs = vm_item_cap_slot();
+                if (cs >= 0) on_vm_capture(cs);
+                ok = vm_menu_pick(mi);
+            }
+            if (ok) {
+                have = 0;
+                sel = 0;
+                g_um_hover = -1;
+            }
+        }
+        if (have && ev.type == EV_MENU && auto_mode && now - ev_time > 600) {
+            int n = vm_menu_view_count();
+            for (int i = 0; i < n; i++) {
+                if (menu_clickable(i) && vm_menu_pick(i)) {
+                    have = 0;
+                    sel = 0;
+                    break;
+                }
+            }
+        }
+        int do_adv = 0;
+        if (have && ev.type == EV_TEXT) {
+            if (want_advance) { skip_mode = 0; do_adv = 1; }
+            else if (skip_mode && now - ev_time >= 1) do_adv = 1;
+            else if (auto_mode && now - ev_time > g_auto_delay) do_adv = 1;
+        }
+        want_advance = 0;
+        if (do_adv) have = 0;
+        if (!have) {
+            want_choice = -1;
+            if (vm_next(&ev)) {
+                have = 1;
+                ev_time = now;                sel = 0;
+                if (ev.type == EV_TEXT)
+                    dbg_logf("ev ", "EV_TEXT script=%s spk=%s voice=%s text=%s", vm_cur_script(),
+                             ev.speaker, ev.voice, ev.text);
+                else if (ev.type == EV_CHOICE || ev.type == EV_MENU)
+                    dbg_logf("ev ", "EV_%s script=%s nopts=%d",
+                             ev.type == EV_CHOICE ? "CHOICE" : "MENU", vm_cur_script(), ev.nopts);
+                else if (ev.type == EV_WAIT)
+                    dbg_logf("ev ", "EV_WAIT script=%s ms=%d", vm_cur_script(), ev.wait_ms);
+                if (ev.type == EV_TEXT || (ev.type == EV_CHOICE && ev.text[0])) {
+                    log_push(&ev);
+                    if (ev.voice[0]) audio_on_sound(SND_VOICE_PLAY, ev.voice, 0);
+                    else audio_on_sound(SND_VOICE_STOP, NULL, 0);
+                    if (skip_mode && ev.voice[0] && g_set_vskip)
+                        skip_mode = 0;
+                }
+                if (ev.type == EV_CHOICE || ev.type == EV_MENU || ev.type == EV_END) {
+                    skip_mode = 0;
+                } else if (ev.type == EV_WAIT) {
+                    Uint64 ms = (Uint64)ev.wait_ms;
+                    if (getenv("SIM_NOWAIT")) ms = 0;
+                    g_wait_until = now + ms;
+                    if (getenv("SIM_TRACE")) fprintf(stderr, "[wait] %llums\n", (unsigned long long)ms);
+                }
+            }
+        }
+
+        SDL_SetRenderTarget(g_ren, g_frame_tex);
+        SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255);
+        SDL_RenderClear(g_ren);
+        draw_background();
+        {
+            const char *bgn = vm_bg_name();
+            if (bgn && bgn[0] && strcmp(bgn, g_shown_bg) != 0) {
+                int mode_full = vm_bg_mode();
+                int mode = mode_full & 0xff; /* low byte = transition mode; bit8 = sepia */
+                int tint = (mode_full & 0x100) ? 2 : 0;
+                int new_kind = 0;
+                UiTex *new_tex = NULL;
+                if (strcasecmp(bgn, "bl") == 0) new_kind = 2;
+                else if (strcasecmp(bgn, "wh") == 0) new_kind = 3;
+                else if (bg_available(bgn, tint)) {
+                    new_kind = 1;
+                    if (strncmp(bgn, "fm_", 3) != 0) {
+                        new_tex = capture_lookup(bgn);
+                        if (!new_tex) new_tex = ui_tex_get(g_ren, bgn, tint);
+                    }
+                }
+                if (new_kind) {
+                    int prev_was = g_bg_kind;
+                    UiTex *prev_tex = g_bgtex;
+                    Uint64 tnow0 = SDL_GetTicks();
+                    g_prev_kind = prev_was; g_prev_tex = prev_tex;
+                    snprintf(g_prev_bg, sizeof(g_prev_bg), "%s", g_shown_bg);
+                    int fade = 1;
+                    if (prev_was == 0 || mode == 0x0000 || mode == 0x0001) fade = 0;
+                    if (new_kind == 2 && mode != 0x0002 && mode != 0x0010) fade = 0;
+                    if (fade) {
+                        g_trans_type = 1;
+                        g_trans_t0 = tnow0;
+                        g_trans_dur = (new_kind == 2) ? 700 : ((mode == 0x0010) ? 1200 : 900);
+                    } else {
+                        g_trans_type = 0;
+                    }
+                    g_bg_kind = new_kind; g_bgtex = new_tex;
+                    snprintf(g_shown_bg, sizeof(g_shown_bg), "%s", bgn);
+                }
+            }
+            Uint64 tnow = SDL_GetTicks();
+            if (g_trans_type && g_trans_dur > 0 && tnow - g_trans_t0 < g_trans_dur) {
+                float p = (float)(tnow - g_trans_t0) / (float)g_trans_dur;
+                if (p < 0) p = 0;
+                if (p > 1) p = 1;
+                draw_bg_named(g_prev_kind, g_prev_bg, g_prev_tex, 1.0f);
+                draw_bg_named(g_bg_kind, g_shown_bg, g_bgtex, p);
+            } else {
+                g_trans_type = 0;
+                draw_bg_named(g_bg_kind, g_shown_bg, g_bgtex, 1.0f);
+            }
+            /* G20/0x0008 special effect image layer (eyecatch / title1 opening) */
+            const char *fxn = vm_fx_name();
+            if (fxn && fxn[0]) {
+                if (strcmp(fxn, g_fx_shown) != 0) {
+                    snprintf(g_fx_shown, sizeof(g_fx_shown), "%s", fxn);
+                    g_fx_t0 = tnow;
+                }
+                UiTex *ft = ui_tex_get(g_ren, fxn, 0);
+                if (ft && ft->tex) {
+                    float el = (float)(tnow - g_fx_t0);
+                    if (ft->h > WIN_H + 8) {
+                        float p = el / 1500.0f;
+                        if (p < 0) p = 0;
+                        if (p > 1) p = 1;
+                        float sh = (float)ft->h * ((float)WIN_W / (float)ft->w);
+                        float yoff = -(sh - (float)WIN_H) * p;
+                        SDL_SetTextureAlphaMod(ft->tex, 255);
+                        SDL_SetTextureBlendMode(ft->tex, SDL_BLENDMODE_BLEND);
+                        SDL_FRect dst = { 0, yoff, (float)WIN_W, sh };
+                        SDL_RenderTexture(g_ren, ft->tex, NULL, &dst);
+                    } else {
+                        float p = el / 250.0f;
+                        if (p < 0) p = 0;
+                        if (p > 1) p = 1;
+                        draw_bg_layer(1, ft, p);
+                    }
+                }
+            } else {
+                g_fx_shown[0] = 0;
+            }
+            int cn = vm_char_count();
+            if (cn > 0) {
+                /* G20/0xcb: exe handler 0x42a099 picks the horizontal slot from
+                   the table at ebp+0x7a11a3 (x = 640 / 340 / 940; count==2 uses
+                   entries 1,2, otherwise 0,1,2).  The script fields are
+                   "vy/sx/sy": vy is the vertical offset, canvas centre y =
+                   vy + ch/2.  Sprite canvas top-left = (slot_x - cw*sx/2,
+                   vy + ch*(1-sy)/2).  Verified against Lutris screenshots:
+                   single C07a (-241,.72) centre (640, 783); two chars C08c
+                   (-239,.70) at x=340 and C08b (-273,.69) at x=940. */
+                float midx = (float)cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_X", 0)
+                           + (float)cfg_int("MESSAGEWINDOW", "MW_DRAW_WIDTH", 1280) / 2.0f;
+                static const float slot_rel[3] = { 0.0f, -300.0f, 300.0f };
+                int base_idx = (cn == 2) ? 1 : 0;
+                for (int ci = 0; ci < cn; ci++) {
+                    char nm[64];
+                    float vy = 0, csx = 1, csy = 1;
+                    vm_char_get(ci, nm, sizeof(nm), &vy, &csx, &csy);
+                    if (!nm[0] || nm[0] == '-') continue; /* empty slot placeholder */
+                    float sx = (csx > 0 ? csx : 1.0f);
+                    float sy = (csy > 0 ? csy : 1.0f);
+                    int si = base_idx + ci;
+                    if (si > 2) si = 2;
+                    float slot_x = midx + slot_rel[si];
+                    char layers[4][64];
+                    int nl = ui_chara_layers(nm, layers);
+                    if (nl > 0) {
+                        float cw = 601.0f, chh = 2048.0f;
+                        UiTex *first = ui_tex_get(g_ren, layers[0], 0);
+                        if (first && first->tex) { cw = (float)first->cw; chh = (float)first->ch; }
+                        float left = slot_x - cw * sx / 2.0f;
+                        float top = vy + chh * (1.0f - sy) / 2.0f;
+                        for (int li = 0; li < nl; li++) {
+                            UiTex *lt = ui_tex_get(g_ren, layers[li], 0);
+                            if (!lt || !lt->tex) continue;
+                            ui_draw_scaled(lt, left + lt->px * sx, top + lt->pt * sy,
+                                           lt->w * sx, lt->h * sy);
+                        }
+                        continue;
+                    }
+                    const char *base = nm;
+                    if (strncmp(base, "fm_", 3) == 0) base += 3;
+                    UiTex *ct = ui_tex_get(g_ren, base, 0);
+                    if (ct && ct->tex) {
+                        float cw = ct->cw > 0 ? (float)ct->cw : (float)ct->w;
+                        float chh = ct->ch > 0 ? (float)ct->ch : (float)ct->h;
+                        float left = slot_x - cw * sx / 2.0f;
+                        float top = vy + chh * (1.0f - sy) / 2.0f;
+                        ui_draw_scaled(ct, left + ct->px * sx, top + ct->pt * sy,
+                                       ct->w * sx, ct->h * sy);
+                    }
+                }
+            }
+        }
+        /* G20/0x006e animated sprite layers (characters, item/status UI) */
+        {
+            int an = vm_anim_count();
+            for (int ai = 0; ai < an; ai++) {
+                char anm[64];
+                float ax = 0, ay = 0, asx = 1.0f, asy = 1.0f;
+                if (!vm_anim_get(ai, anm, sizeof(anm), &ax, &ay, &asx, &asy)) continue;
+                if (asx <= 0.0001f) asx = 0.0001f;
+                if (asy <= 0.0001f) asy = 0.0001f;
+                float midx = (float)cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_X", 0)
+                           + (float)cfg_int("MESSAGEWINDOW", "MW_DRAW_WIDTH", 1280) / 2.0f;
+                if (strncmp(anm, "fm_", 3) == 0) {
+                    char layers[4][64];
+                    int nl = ui_chara_layers(anm, layers);
+                    if (nl > 0) {
+                        float cw = 601.0f, chh = 2048.0f;
+                        UiTex *first = ui_tex_get(g_ren, layers[0], 0);
+                        if (first && first->tex) { cw = (float)first->cw; chh = (float)first->ch; }
+                        float left = midx + ax - cw * asx / 2.0f;
+                        float top = ay + chh * (1.0f - asy) / 2.0f;
+                        for (int li = 0; li < nl; li++) {
+                            UiTex *lt = ui_tex_get(g_ren, layers[li], 0);
+                            if (!lt || !lt->tex) continue;
+                            ui_draw_scaled(lt, left + lt->px * asx, top + lt->pt * asy,
+                                           lt->w * asx, lt->h * asy);
+                        }
+                    }
+                } else {
+                    UiTex *t = ui_tex_get(g_ren, anm, 0);
+                    if (!t || !t->tex) continue;
+                    float cw = t->cw > 0 ? (float)t->cw : (float)t->w;
+                    float chh = t->ch > 0 ? (float)t->ch : (float)t->h;
+                    float left = midx + ax - cw * asx / 2.0f;
+                    float top = ay + chh * (1.0f - asy) / 2.0f;
+                    ui_draw_scaled(t, left + t->px * asx, top + t->pt * asy,
+                                   t->w * asx, t->h * asy);
+                }
+            }
+        }
+        {
+            int hide_hud = have && (ev.type == EV_TEXT || ev.type == EV_STATUS) &&
+                           !g_text_hidden && !g_log_open && !g_sl_open && !g_sys_open;
+            int hide_icons = hide_hud ||
+                (have && ev.type == EV_MENU && menu_has_special());
+            int hide_time = have && ev.type == EV_STATUS;
+            draw_vm_overlays(hide_hud, hide_icons, hide_time);
+        }
+        g_mmb_visible = mapmenu_title_active(&ev, have) && g_mouse_y < (float)g_mmb_h;
+        if (have && ev.type == EV_MENU) {
+            draw_script_menu();
+            if (!title_menu_state(&ev, have) && !g_text_hidden && !g_log_open &&
+                !g_sl_open && !g_sys_open)
+                draw_bottom_toolbar();
+            draw_map_menu_bar();
+        }
+        if (have && ev.type == EV_TEXT && !g_text_hidden && !g_log_open && !g_sl_open) {
+            if (ev.speaker[0]) draw_dialogue_ui(0, ev.voice);
+            else { draw_click_wait_anim(); draw_bottom_toolbar(); }
+            draw_dialogue_text(&ev);
+        }
+        else if (have && ev.type == EV_CHOICE) {
+            if (ev.text[0] && !g_text_hidden && !g_log_open && !g_sl_open) {
+                if (ev.speaker[0]) draw_dialogue_ui(0, ev.voice);
+                else { draw_click_wait_anim(); draw_bottom_toolbar(); }
+                draw_dialogue_text(&ev);
+            }
+            draw_choices(&ev, sel);
+            if (!g_text_hidden && !g_log_open && !g_sl_open && !g_sys_open)
+                draw_bottom_toolbar();
+        } else if (have && ev.type == EV_END) {
+            draw_text("THE END", 540, 330, (SDL_Color){240, 220, 180, 255});
+        }
+        if (have && ev.type == EV_WAIT && !title_menu_state(&ev, have) && !g_text_hidden &&
+            !g_log_open && !g_sl_open && !g_sys_open && !vm_gallery_active())
+            draw_bottom_toolbar();
+        if (g_ptb_n > 0 && ext_twb_allowed(&ev, have))
+            draw_persistent_toolbar();
+        if (g_top_n > 0 && ext_twb_allowed(&ev, have) &&
+            g_mouse_y < (float)g_top_h)
+            draw_top_hover_menu();
+        if (vm_gallery_active()) draw_gallery();
+
+        if (g_sl_open == 2 && g_sl_need_thumb) {
+            if (g_sl_thumbsrc) SDL_DestroySurface(g_sl_thumbsrc);
+            g_sl_thumbsrc = SDL_RenderReadPixels(g_ren, NULL);
+            g_sl_need_thumb = 0;
+        }
+        if (g_side_open) draw_side_menu();
+        if (g_sys_open) draw_system_screen();
+        if (g_log_open) draw_backlog();
+        if (g_sl_open) slot_ui_draw();
+        if (getenv("SIM_HUD")) {
+        char hud[160];
+        snprintf(hud, sizeof(hud), "%s  stack=%d  [SPACE] next  [A] auto  [ESC] quit  auto=%d skip=%d",
+                 vm_cur_script(), vm_stack_depth(), auto_mode, skip_mode);
+        draw_text_small(hud, 16, 696, (SDL_Color){130, 130, 160, 255});
+        int ty = 14;
+        for (int i = 0; i < MAXTOAST; i++) {
+            if (!g_toast[i][0]) continue;
+            if (now - g_toast_t[i] > 3800) { g_toast[i][0] = 0; continue; }
+            draw_text_small(g_toast[i], 18, (float)ty, (SDL_Color){220, 200, 140, 255});
+            ty += 22;
+        }
+        }
+        draw_flash_overlay();
+        /* present the offscreen 1280x720 frame (with optional shake offset) */
+        SDL_SetRenderTarget(g_ren, NULL);
+        SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255);
+        SDL_RenderClear(g_ren);
+        float shx = 0, shy = 0;
+        vm_shake_get(&shx, &shy);
+        SDL_FRect fdst = { shx, shy, (float)WIN_W, (float)WIN_H };
+        SDL_SetTextureBlendMode(g_frame_tex, SDL_BLENDMODE_NONE);
+        SDL_RenderTexture(g_ren, g_frame_tex, NULL, &fdst);
+        const char *shot = getenv("SIM_SHOT");
+        if (shot && now > (Uint64)atoi(getenv("SIM_SHOT_DELAY") ? getenv("SIM_SHOT_DELAY") : "2500")) {
+            SDL_Surface *ss = SDL_RenderReadPixels(g_ren, NULL);
+            if (ss) { SDL_SaveBMP(ss, shot); SDL_DestroySurface(ss); }
+            running = 0;
+        }
+        SDL_RenderPresent(g_ren);
+        SDL_Delay(4);
+    }
+    audio_shutdown();
+    capture_free_all();
+    if (g_frame_tex) { SDL_DestroyTexture(g_frame_tex); g_frame_tex = NULL; }
+    if (g_sl_rt) { SDL_DestroyTexture(g_sl_rt); g_sl_rt = NULL; }
+    text_cache_shutdown();
+    wrap_shutdown();
+    ui_tex_shutdown();
+    dbg_shutdown();
+    TTF_Quit();
+    SDL_DestroyRenderer(g_ren);
+    SDL_DestroyWindow(win);
+    SDL_Quit();
+    return 0;
+}
