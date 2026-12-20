@@ -846,3 +846,14 @@ swap 后小端）。官方样本：`N0_0100_013` = (16,15,29) 对应首指令 `h
 - 验证：空进度进 `MEMORY` 11 格全部 `NO DATA` 与官方截图一致；100% 后为灰白缩略图、无右上数字，
   NEXT 翻到第 2 页正常；点击第 1 页 `N1_0031_001`、第 2 页 `N1_0032_014` 均进入场景并显示
   背景/立绘/旁白；`PREVIOUS/RETURN/NEXT` 悬停高亮与跳转正常。
+
+## SYSTEM 菜单落实 / 地图选择存档 / title 前隐藏菜单 (v3.19)
+
+- SYSTEM 五页交互修正：
+  - 选中态绘制：每个选项按当前设置高亮（浅灰底黑字），不再只有悬停反馈；SW_GROUP 支持网格多行（S_MES_CONFIRM、S_SOUND/SOUND_HSE/SOUND_HSE03 各 4x2），SW_SLIDE 支持多行滑块（窗口不透明度/RGB、4 路音量、3 路效果音量），新增 SW_PUSH 第 5 页 8 个角色语音量滑块。
+  - 修正右键四档映射（SYSTEM表示/ウィンドウ消去/スキップ/オート，1..4）；补全 S_END 退出、窗口默认重置、S_CLOTHES、S_TEST_GRAPHIC、S_SOUND_CHECK（重播最近语音）、S_FINISH_EFFECT、S_ECSTACY_NAVI、4 组 S_E_SPOT_*、页面标签高亮、S_TEXTSPEED/S_AUTOSPEED、S_ECSTACY_NAVI_COUNT、S_VP_SOUND_DOWN 等状态更新与持久化。
+  - 实际行为接线：右键分配在对话/等待画面生效；滚轮按分配打开回溯；S_SKIP_S_STOP 控制选择支后是否取消跳过，S_SKIP_V_STOP/E_STOP 控制语音/射精文本取消跳过；窗口底图开关与不透明度作用到对白窗口；4 路音量与分类音效开关实时调整 BGM/语音/SE/HSE 增益；显示模式/分辨率沿用现有窗口切换。
+  - 设置覆盖保存到 save/lune_system.cfg（存在则优先读取），避免覆盖官方 system.cfg。
+- 地图选择界面存档：slot_ui_activate() 的 SAVE 资格加入 EV_MENU（地图选择/脚本菜单画面），实测在 90_MAP01_01 地图选择菜单打开 SAVE 面板点击槽 1 可覆盖已有 42,631 字节存档并正常写出，日志 [slotui] saved slot=1 idx=0。
+- title 前弹出菜单：新增 g_before_title，从启动到首次进入 title 菜单（attention 免责声明、lune logo、brand/贩售信息）期间禁用顶栏 MAPMENU、底部工具栏、右侧栏及右键菜单；实测鼠标移到顶部/底部/右侧无任何弹出菜单，进入 title 后顶栏恢复正常。
+- 尚未完全接入引擎影响的项：字体选择仍是预设循环（非官方字体对话框 UI）、全身裸体模式、射精位置/画面效果/绝顶导航在 H 场景脚本中的具体表现、文本逐字速度与语音等待策略；这些项目前已可点击、正确高亮并持久化。

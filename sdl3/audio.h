@@ -11,5 +11,6 @@ void audio_pump(void);
 const char *audio_bgm_name(void);
 uint64_t audio_bgm_pos_frames(void);
 void audio_restore_bgm(const char *name, uint64_t pos_frames);
+void audio_set_user_volume(int idx, int vol100);
 
 #endif

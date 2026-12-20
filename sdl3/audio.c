@@ -239,6 +239,13 @@ static size_t g_bgm_pos_bytes;
 static int g_bgm_on;
 static char g_bgm_name[32];
 static float g_bgm_gain = 1.0f;
+static float g_vol_mul[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+void audio_set_user_volume(int idx, int vol100) {
+    if (idx < 0 || idx > 3) return;
+    if (vol100 < 0) vol100 = 0;
+    if (vol100 > 100) vol100 = 100;
+    g_vol_mul[idx] = (float)vol100 / 100.0f;
+}
 static const float SE_GAIN = 0.72f, VOICE_GAIN = 0.85f, BGM_BASE = 0.60f;
 
 #define MAX_SE 16
@@ -537,15 +544,15 @@ static void mix_frames(int16_t *out, int frames) {
         size_t pos = g_bgm_pos_bytes / 4;
         for (int i = 0; i < frames; i++) {
             if (pos >= total_frames) pos = loop_frames;
-            acc[i * 2] += (int32_t)(pcm[pos * 2] * g_bgm_gain * BGM_BASE);
-            acc[i * 2 + 1] += (int32_t)(pcm[pos * 2 + 1] * g_bgm_gain * BGM_BASE);
+            acc[i * 2] += (int32_t)(pcm[pos * 2] * g_bgm_gain * BGM_BASE * g_vol_mul[0]);
+            acc[i * 2 + 1] += (int32_t)(pcm[pos * 2 + 1] * g_bgm_gain * BGM_BASE * g_vol_mul[0]);
             pos++;
         }
         g_bgm_pos_bytes = pos * 4;
     }
 
-    mix_chan(&g_voice, acc, frames, VOICE_GAIN);
-    for (int c = 0; c < MAX_SE; c++) mix_chan(&g_se_ch[c], acc, frames, SE_GAIN);
+    mix_chan(&g_voice, acc, frames, VOICE_GAIN * g_vol_mul[1]);
+    for (int c = 0; c < MAX_SE; c++) mix_chan(&g_se_ch[c], acc, frames, SE_GAIN * g_vol_mul[2]);
 
     for (int i = 0; i < frames * 2; i++) {
         int32_t v = (int32_t)(acc[i] * 0.85);

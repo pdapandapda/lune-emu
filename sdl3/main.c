@@ -18,6 +18,7 @@
 #define WIN_H 720
 
 static TTF_Font *g_font;
+static int g_set_window_stat = 0, g_set_window_base_draw = 1;
 static TTF_Font *g_font_small;
 static TTF_Font *g_font_choice;
 /* slot list text: "No.xxx" meta line uses a smaller size than date/summary,
@@ -742,8 +743,18 @@ static void draw_dialogue_ui(int emit_voice, const char *voice) {
     int mwy = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_Y", 463);
     char an[64];
     /* message window base (MW_DRAW_POS_*, asset place_top inside its canvas) */
-    win_asset(an, sizeof(an), "sys_window_base");
-    draw_asset_in_canvas(an, 1, (float)mwx, (float)mwy);
+    if (g_set_window_base_draw) {
+        win_asset(an, sizeof(an), "sys_window_base");
+        UiTex *wt = ui_tex_get(g_ren, an, 1);
+        if (wt && wt->tex) {
+            int op = g_set_window_stat;
+            if (op < 0 || op > 255) op = 255;
+            SDL_SetTextureAlphaMod(wt->tex, (Uint8)op);
+            ui_draw_scaled(wt, (float)mwx + (float)wt->px, (float)mwy + (float)wt->pt,
+                           (float)wt->w, (float)wt->h);
+            SDL_SetTextureAlphaMod(wt->tex, 255);
+        }
+    }
     draw_bottom_toolbar();
     draw_click_wait_anim();
     (void)emit_voice; (void)voice;
@@ -1124,7 +1135,7 @@ static void draw_script_menu(void) {
 
 /* ---------- [SYSTEM] and [MENU] config driven menus ---------- */
 static int g_sys_open, g_sys_page = 2, g_sys_max = 5;
-typedef struct { int x, y, w, h; int page, idx, count; char part[48]; } SysHit;
+typedef struct { int x, y, w, h; int page, idx, count, row; char part[48]; } SysHit;
 static SysHit g_sys_hits[128];
 static int g_sys_hit_n;
 
@@ -1150,7 +1161,6 @@ static int g_set_textspeed = 6, g_set_autospeed = 6;
 static int g_set_skip = 0, g_set_hskip = 0, g_set_sskip = 0, g_set_vskip = 0, g_set_eskip = 0;
 static int g_set_auto_voice_cut = 1, g_set_read_color = 1, g_set_vulgar = 0;
 static int g_set_rclick = 1, g_set_bwheel = 1, g_set_graphic = 0;
-static int g_set_window_stat = 0, g_set_window_base_draw = 1;
 static int g_set_nsmode = 0, g_set_wsmode = 0, g_set_font = 0;
 /* display settings driven by [GAMESYSTEM] WINDOW_MODE / DEF_WINDOW_*_STAT%02d
    and the SYSTEM menu parts S_SCREEN (window/fullscreen), S_NS_MODE (4:3
@@ -1162,8 +1172,23 @@ typedef struct { int w, h; } WinRes;
 static WinRes g_nres[MAX_WIN_RES], g_wres[MAX_WIN_RES];
 static int g_nres_n, g_wres_n;
 static int g_set_mes_confirm[8] = {1,1,1,1,1,1,1,1};
-static int g_set_sound_volume[4] = {55,90,80,80};
-static int g_set_ecstasy[2] = {1,4};
+static int g_set_sound_volume[4] = {55,90,80,80}; /* BGM, voice, SE, HSE */
+static int g_set_vp_vol[3] = {80,80,80};          /* voice-play effect sound rows */
+static int g_set_ecstasy[2] = {1,4};              /* [0]=on/off, [1]=click count 1..5 */
+static int g_set_clothes = 0;            /* 0 normal, 1 all naked */
+static int g_set_startup_dialog = 0;     /* startup monitor dialog on/off */
+static int g_set_voice_cut = 1;          /* click stops voice */
+static int g_set_snd_bgm = 1, g_set_snd_hse = 1, g_set_snd_hse03 = 1;
+static int g_set_snd_on[4] = {1,1,1,1};
+static int g_set_hse_on[4] = {1,1,1,1};
+static int g_set_hse03_on[4] = {1,1,1,1};
+static int g_set_finish_effect = 1;
+static int g_set_vp_snd[3] = {0,0,0};    /* voice-play effect rows: 0 default 1 custom */
+static int g_set_espot[4] = {0,0,0,0};   /* 0 choices 1 inside 2 outside */
+static int g_set_chara_vol[8] = {70,70,70,70,70,70,70,70};
+static int g_set_win_rgb[3] = {255,255,255};
+static int g_set_font_idx = 0;           /* font dialog preset 0..2 */
+static char g_last_voice[96];            /* last played voice for SOUND_CHECK test */
 static Uint64 g_auto_delay = 1200;
 static int g_want_title = 0;
 
@@ -1181,6 +1206,7 @@ static int g_mmb_n;
 static int g_mmb_w = 1280, g_mmb_h = 48;
 static int g_mmb_press = -1;
 static int g_mmb_visible;
+static int g_before_title = 1; /* startup logo / disclaimer / brand pages */
 
 static int mapmenu_is_title_action(const char *a) {
     return strcasecmp(a, "SYSTEM") == 0 || strcasecmp(a, "TITLE") == 0 ||
@@ -1416,6 +1442,8 @@ static void settings_defaults(void) {
     g_set_bwheel = cfg_int("SYSTEM", "SYS_DEF_BWHEEL", 1);
     g_set_graphic = cfg_int("SYSTEM", "SYS_DEF_GRAPHIC", 1);
     g_set_window_base_draw = cfg_int("SYSTEM", "SYS_DEF_WINDOW_BASE_DRAW", 1);
+    g_set_finish_effect = cfg_int("SYSTEM", "SYS_DEF_FINISH_EFFECT", 1);
+    g_set_voice_cut = cfg_int("SYSTEM", "SYS_DEF_VOICE_CUT", 1);
     parse_int_list(cfg_get("SYSTEM", "SYS_DEF_MES_CONFIRM"), g_set_mes_confirm, 8, 1);
     parse_int_list(cfg_get("SYSTEM", "SYS_DEF_SOUND_VOLUME"), g_set_sound_volume, 4, 80);
     parse_int_list(cfg_get("SYSTEM", "SYS_DEF_ECSTASY_NAVIGATION"), g_set_ecstasy, 2, 1);
@@ -1427,7 +1455,7 @@ static void settings_defaults(void) {
 /* user overrides persisted next to the save files: <save_dir>/system.cfg */
 static void settings_save(void) {
     char path[720];
-    snprintf(path, sizeof(path), "%ssystem.cfg", g_save_dir);
+    snprintf(path, sizeof(path), "%slune_system.cfg", g_save_dir);
     FILE *f = fopen(path, "w");
     if (!f) return;
     fprintf(f, "TEXTSPEED=%d\nAUTOSPEED=%d\nSKIP=%d\nH_SKIP=%d\nS_SKIP=%d\nV_SKIP=%d\nE_SKIP=%d\n",
@@ -1442,14 +1470,27 @@ static void settings_save(void) {
             g_set_mes_confirm[6], g_set_mes_confirm[7]);
     fprintf(f, "SOUND_VOLUME=%d,%d,%d,%d\n", g_set_sound_volume[0], g_set_sound_volume[1],
             g_set_sound_volume[2], g_set_sound_volume[3]);
+    fprintf(f, "VP_VOLUME=%d,%d,%d\n", g_set_vp_vol[0], g_set_vp_vol[1], g_set_vp_vol[2]);
+    fprintf(f, "VP_SOUND=%d,%d,%d\n", g_set_vp_snd[0], g_set_vp_snd[1], g_set_vp_snd[2]);
+    fprintf(f, "CLOTHES=%d\nSTARTUP_DIALOG=%d\nVOICE_CUT=%d\n", g_set_clothes, g_set_startup_dialog, g_set_voice_cut);
+    fprintf(f, "SND_BGM=%d\nSND_HSE=%d\nSND_HSE03=%d\nFINISH_EFFECT=%d\n", g_set_snd_bgm, g_set_snd_hse, g_set_snd_hse03, g_set_finish_effect);
+    fprintf(f, "SND_ON=%d,%d,%d,%d\nHSE_ON=%d,%d,%d,%d\nHSE03_ON=%d,%d,%d,%d\n",
+            g_set_snd_on[0], g_set_snd_on[1], g_set_snd_on[2], g_set_snd_on[3],
+            g_set_hse_on[0], g_set_hse_on[1], g_set_hse_on[2], g_set_hse_on[3],
+            g_set_hse03_on[0], g_set_hse03_on[1], g_set_hse03_on[2], g_set_hse03_on[3]);
+    fprintf(f, "ESPOT=%d,%d,%d,%d\nCHARA_VOLUME=%d,%d,%d,%d,%d,%d,%d,%d\nFONT=%d\n",
+            g_set_espot[0], g_set_espot[1], g_set_espot[2], g_set_espot[3],
+            g_set_chara_vol[0], g_set_chara_vol[1], g_set_chara_vol[2], g_set_chara_vol[3],
+            g_set_chara_vol[4], g_set_chara_vol[5], g_set_chara_vol[6], g_set_chara_vol[7], g_set_font_idx);
     fclose(f);
 }
 
 static void settings_load(void) {
     settings_defaults();
     char path[720];
-    snprintf(path, sizeof(path), "%ssystem.cfg", g_save_dir);
+    snprintf(path, sizeof(path), "%slune_system.cfg", g_save_dir);
     FILE *f = fopen(path, "r");
+    if (!f) { snprintf(path, sizeof(path), "%ssystem.cfg", g_save_dir); f = fopen(path, "r"); }
     if (!f) return;
     char line[256];
     while (fgets(line, sizeof(line), f)) {
@@ -1480,6 +1521,21 @@ static void settings_load(void) {
         else if (!strcmp(line, "SCREEN_GROUP")) g_set_screen_group = atoi(v) ? 1 : 0;
         else if (!strcmp(line, "MES_CONFIRM")) parse_int_list(v, g_set_mes_confirm, 8, 1);
         else if (!strcmp(line, "SOUND_VOLUME")) parse_int_list(v, g_set_sound_volume, 4, 80);
+        else if (!strcmp(line, "VP_VOLUME")) parse_int_list(v, g_set_vp_vol, 3, 80);
+        else if (!strcmp(line, "VP_SOUND")) parse_int_list(v, g_set_vp_snd, 3, 0);
+        else if (!strcmp(line, "CLOTHES")) g_set_clothes = atoi(v) ? 1 : 0;
+        else if (!strcmp(line, "STARTUP_DIALOG")) g_set_startup_dialog = atoi(v) ? 1 : 0;
+        else if (!strcmp(line, "VOICE_CUT")) g_set_voice_cut = atoi(v) ? 1 : 0;
+        else if (!strcmp(line, "SND_BGM")) g_set_snd_bgm = atoi(v) ? 1 : 0;
+        else if (!strcmp(line, "SND_ON")) parse_int_list(v, g_set_snd_on, 4, 1);
+        else if (!strcmp(line, "HSE_ON")) parse_int_list(v, g_set_hse_on, 4, 1);
+        else if (!strcmp(line, "HSE03_ON")) parse_int_list(v, g_set_hse03_on, 4, 1);
+        else if (!strcmp(line, "SND_HSE")) g_set_snd_hse = atoi(v) ? 1 : 0;
+        else if (!strcmp(line, "SND_HSE03")) g_set_snd_hse03 = atoi(v) ? 1 : 0;
+        else if (!strcmp(line, "FINISH_EFFECT")) g_set_finish_effect = atoi(v) ? 1 : 0;
+        else if (!strcmp(line, "ESPOT")) parse_int_list(v, g_set_espot, 4, 0);
+        else if (!strcmp(line, "CHARA_VOLUME")) parse_int_list(v, g_set_chara_vol, 8, 70);
+        else if (!strcmp(line, "FONT")) g_set_font_idx = atoi(v);
     }
     fclose(f);
     settings_recalc_auto();
@@ -1497,26 +1553,110 @@ static void load_system_cfg(void) {
     }
 }
 
-static int setting_slider_get(const char *part) {
-    if (!strcmp(part, "S_WINDOW_STAT")) return g_set_window_stat;
-    if (!strcmp(part, "S_SOUND_VOLUME")) return g_set_sound_volume[0];
-    if (!strcmp(part, "S_VP_SOUND_DOWN_VOLUME")) return g_set_sound_volume[2];
-    if (!strcmp(part, "S_ECSTASY_NAVI_COUNT")) return g_set_ecstasy[1];
+static void audio_apply_user_volumes(void) {
+    audio_set_user_volume(0, g_set_snd_on[0] ? g_set_sound_volume[0] : 0);
+    audio_set_user_volume(1, g_set_snd_on[1] ? g_set_sound_volume[1] : 0);
+    audio_set_user_volume(2, g_set_snd_on[2] ? g_set_sound_volume[2] : 0);
+    audio_set_user_volume(3, g_set_snd_on[3] ? g_set_sound_volume[3] : 0);
+}
+
+static int setting_slider_rows(const char *part) {
+    if (!strcmp(part, "S_WINDOW_STAT")) return 4;
+    if (!strcmp(part, "S_SOUND_VOLUME")) return 4;
+    if (!strcmp(part, "S_VP_SOUND_DOWN_VOLUME")) return 3;
+    return 1;
+}
+
+static int setting_slider_get_row(const char *part, int row) {
+    if (!strcmp(part, "S_WINDOW_STAT")) {
+        if (row == 0) return g_set_window_stat * 100 / 255;
+        if (row >= 1 && row <= 3) return g_set_win_rgb[row - 1] * 100 / 255;
+        return 0;
+    }
+    if (!strcmp(part, "S_SOUND_VOLUME"))
+        return (row >= 0 && row < 4) ? g_set_sound_volume[row] : 0;
+    if (!strcmp(part, "S_VP_SOUND_DOWN_VOLUME"))
+        return (row >= 0 && row < 3) ? g_set_vp_vol[row] : 0;
     if (!strcmp(part, "S_TEST_SLIDE")) return 50;
     return 0;
 }
 
-static void setting_slider_set(const char *part, int val) {
+static void audio_apply_user_volumes(void);
+
+static void setting_slider_set_row(const char *part, int row, int val) {
     if (val < 0) val = 0;
     if (val > 100) val = 100;
-    if (!strcmp(part, "S_WINDOW_STAT")) g_set_window_stat = val * 255 / 100;
-    else if (!strcmp(part, "S_SOUND_VOLUME")) {
-        g_set_sound_volume[0] = val;
-        audio_on_sound(SND_VOLUME, NULL, val * 100);
-    } else if (!strcmp(part, "S_VP_SOUND_DOWN_VOLUME")) g_set_sound_volume[2] = val;
-    else if (!strcmp(part, "S_ECSTASY_NAVI_COUNT")) g_set_ecstasy[1] = val;
+    if (!strcmp(part, "S_WINDOW_STAT")) {
+        if (row == 0) g_set_window_stat = val * 255 / 100;
+        else if (row >= 1 && row <= 3) g_set_win_rgb[row - 1] = val * 255 / 100;
+        settings_save();
+        return;
+    }
+    if (!strcmp(part, "S_SOUND_VOLUME")) {
+        if (row >= 0 && row < 4) g_set_sound_volume[row] = val;
+        audio_apply_user_volumes();
+    } else if (!strcmp(part, "S_VP_SOUND_DOWN_VOLUME")) {
+        if (row >= 0 && row < 3) g_set_vp_vol[row] = val;
+        audio_apply_user_volumes();
+    }
+    settings_save();
 }
 
+static int setting_group_active(const char *part) {
+    if (!strcmp(part, "S_PAGE")) return g_sys_page - 1;
+    if (!strcmp(part, "S_SCREEN")) return g_set_screen_full ? 1 : 0;
+    if (!strcmp(part, "S_NS_MODE")) return g_set_nsmode;
+    if (!strcmp(part, "S_WS_MODE")) return g_set_wsmode;
+    if (!strcmp(part, "S_WINDOW_BASE_DRAW")) return g_set_window_base_draw ? 1 : 0;
+    if (!strcmp(part, "S_GRAPHIC")) return g_set_graphic ? 1 : 0;
+    if (!strcmp(part, "S_BWHEEL")) return g_set_bwheel ? 1 : 0;
+    if (!strcmp(part, "S_RCLICK")) return g_set_rclick > 0 ? g_set_rclick - 1 : 0;
+    if (!strcmp(part, "S_CLOTHES")) return g_set_clothes;
+    if (!strcmp(part, "S_TEST_GRAPHIC")) return g_set_startup_dialog ? 1 : 0;
+    if (!strcmp(part, "S_TEXTSPEED")) return g_set_textspeed - 1;
+    if (!strcmp(part, "S_AUTOSPEED")) return g_set_autospeed - 1;
+    if (!strcmp(part, "S_AUTO_VOICE_CUT")) return g_set_auto_voice_cut ? 0 : 1;
+    if (!strcmp(part, "S_READ_TEXT_COLOR")) return g_set_read_color ? 1 : 0;
+    if (!strcmp(part, "S_VULGAR_WORD")) return g_set_vulgar ? 1 : 0;
+    if (!strcmp(part, "S_SKIP")) return g_set_skip ? 1 : 0;
+    if (!strcmp(part, "S_SKIP_H_STOP")) return g_set_hskip ? 1 : 0;
+    if (!strcmp(part, "S_SKIP_S_STOP")) return g_set_sskip ? 1 : 0;
+    if (!strcmp(part, "S_SKIP_V_STOP")) return g_set_vskip ? 1 : 0;
+    if (!strcmp(part, "S_SKIP_E_STOP")) return g_set_eskip ? 1 : 0;
+    if (!strcmp(part, "S_SOUND")) return g_set_snd_on[0] ? 1 : 0;
+    if (!strcmp(part, "S_SOUND_HSE")) return g_set_hse_on[0] ? 1 : 0;
+    if (!strcmp(part, "S_SOUND_HSE03")) return g_set_hse03_on[0] ? 1 : 0;
+    if (!strcmp(part, "S_VOICE_CUT")) return g_set_voice_cut ? 1 : 0;
+    if (!strcmp(part, "S_FINISH_EFFECT")) return g_set_finish_effect ? 1 : 0;
+    if (!strcmp(part, "S_ECSTACY_NAVI")) return g_set_ecstasy[0] ? 1 : 0;
+    if (!strcmp(part, "S_ECSTASY_NAVI_COUNT")) return g_set_ecstasy[1] - 1;
+    return -1;
+}
+
+static int setting_group_row_active(const char *part, int row) {
+    if (!strcmp(part, "S_SOUND")) {
+        return (row >= 0 && row < 4 && g_set_snd_on[row]) ? 1 : 0;
+    }
+    if (!strcmp(part, "S_SOUND_HSE")) {
+        return (row >= 0 && row < 4 && g_set_hse_on[row]) ? 1 : 0;
+    }
+    if (!strcmp(part, "S_SOUND_HSE03")) {
+        return (row >= 0 && row < 4 && g_set_hse03_on[row]) ? 1 : 0;
+    }
+    if (!strcmp(part, "S_MES_CONFIRM")) {
+        if (row < 0 || row > 3) return 0;
+        return g_set_mes_confirm[row] ? 1 : 0;
+    }
+    if (!strcmp(part, "S_VP_SOUND_DOWN")) {
+        if (row < 0 || row > 2) return 0;
+        return g_set_vp_snd[row];
+    }
+    if (!strcmp(part, "S_E_SPOT_I")) return g_set_espot[0];
+    if (!strcmp(part, "S_E_SPOT_F")) return g_set_espot[1];
+    if (!strcmp(part, "S_E_SPOT_P")) return g_set_espot[2];
+    if (!strcmp(part, "S_E_SPOT_E")) return g_set_espot[3];
+    return 0;
+}
 static void setting_bool_ptr(const char *part, int **ptr) {
     *ptr = NULL;
     if (!strcmp(part, "S_SKIP")) *ptr = &g_set_skip;
@@ -1535,6 +1675,8 @@ static void setting_bool_ptr(const char *part, int **ptr) {
 
 static void system_activate(const SysHit *h) {
     const char *p = h->part;
+    int col = h->idx;
+    int row = h->row;
     if (!strcmp(p, "S_PAGE")) {
         g_sys_page = h->idx + 1;
         if (g_sys_page < 1) g_sys_page = 1;
@@ -1542,54 +1684,107 @@ static void system_activate(const SysHit *h) {
         return;
     }
     if (!strcmp(p, "S_GAME")) { g_sys_open = 0; return; }
-    if (!strcmp(p, "S_TITLE")) {
-        g_sys_open = 0;
-        g_want_title = 1;
+    if (!strcmp(p, "S_TITLE")) { g_sys_open = 0; g_want_title = 1; return; }
+    if (!strcmp(p, "S_END")) { g_sys_open = 0; g_want_exit = 1; return; }
+    if (!strcmp(p, "S_WINDOW_STAT_DEFAULT")) {
+        g_set_window_stat = 0xE0;
+        g_set_win_rgb[0] = g_set_win_rgb[1] = g_set_win_rgb[2] = 255;
+        settings_save();
+        push_toast("window opacity reset");
         return;
     }
-    if (!strcmp(p, "S_TEXTSPEED")) {
-        g_set_textspeed = h->idx + 1;
-    } else if (!strcmp(p, "S_AUTOSPEED")) {
-        g_set_autospeed = h->idx + 1;
-        settings_recalc_auto();
-    } else if (!strcmp(p, "S_FONT_SELECT")) {
-        g_set_font = (g_set_font + 1) & 1;
+    if (!strcmp(p, "S_FONT_SELECT")) {
+        g_set_font_idx = (g_set_font_idx + 1) % 3;
+        g_set_font = g_set_font_idx & 1;
+        settings_save();
+        static const char *fn[3] = { "font: gothic", "font: serif", "font: large" };
+        push_toast(fn[g_set_font_idx]);
+        return;
+    }
+    if (!strcmp(p, "S_SOUND_CHECK")) {
+        if (g_last_voice[0]) audio_on_sound(SND_VOICE_PLAY, g_last_voice, 0);
+        else push_toast("voice test: no voice yet");
+        return;
+    }
+    if (!strcmp(p, "S_RCLICK")) {
+        g_set_rclick = col + 1;
+    } else if (!strcmp(p, "S_MES_CONFIRM")) {
+        if (row >= 0 && row < 4) g_set_mes_confirm[row] = col ? 1 : 0;
+    } else if (!strcmp(p, "S_VP_SOUND_DOWN")) {
+        if (row >= 0 && row < 3) g_set_vp_snd[row] = col ? 1 : 0;
+    } else if (!strcmp(p, "S_E_SPOT_I")) {
+        g_set_espot[0] = col;
+    } else if (!strcmp(p, "S_E_SPOT_F")) {
+        g_set_espot[1] = col;
+    } else if (!strcmp(p, "S_E_SPOT_P")) {
+        g_set_espot[2] = col;
+    } else if (!strcmp(p, "S_E_SPOT_E")) {
+        g_set_espot[3] = col;
     } else if (!strcmp(p, "S_SCREEN")) {
-        /* 0 = ウィンドウ, 1 = フルスクリーン (S_SCREEN source buttons) */
-        g_set_screen_full = h->idx ? 1 : 0;
+        g_set_screen_full = col ? 1 : 0;
         display_apply();
     } else if (!strcmp(p, "S_NS_MODE")) {
-        /* exe 0x457400: resolution clicks are ignored while fullscreen */
         if (g_set_screen_full) { push_toast("fullscreen: exit to change resolution"); return; }
-        g_set_nsmode = h->idx;
         g_set_screen_group = 0;
+        g_set_nsmode = col;
         display_apply();
     } else if (!strcmp(p, "S_WS_MODE")) {
         if (g_set_screen_full) { push_toast("fullscreen: exit to change resolution"); return; }
-        g_set_wsmode = h->idx;
         g_set_screen_group = 1;
+        g_set_wsmode = col;
         display_apply();
-    } else if (!strcmp(p, "S_MES_CONFIRM")) {
-        int k = h->idx & 7;
-        g_set_mes_confirm[k] = !g_set_mes_confirm[k];
-    } else {
-        int *bp = NULL;
-        setting_bool_ptr(p, &bp);
-        if (bp) {
-            /* 2-button group: first option = ON, second = OFF */
-            *bp = (h->idx == 0) ? 1 : 0;
-        } else {
-            char msg[96];
-            snprintf(msg, sizeof(msg), "%s = %d", p, h->idx);
-            push_toast(msg);
-            return;
-        }
+    } else if (!strcmp(p, "S_TEXTSPEED")) {
+        g_set_textspeed = col + 1;
+    } else if (!strcmp(p, "S_AUTOSPEED")) {
+        g_set_autospeed = col + 1;
+        settings_recalc_auto();
+    } else if (!strcmp(p, "S_ECSTASY_NAVI_COUNT")) {
+        g_set_ecstasy[1] = col + 1;
+    } else if (!strcmp(p, "S_CLOTHES")) {
+        g_set_clothes = col ? 1 : 0;
+    } else if (!strcmp(p, "S_TEST_GRAPHIC")) {
+        g_set_startup_dialog = col ? 1 : 0;
+    } else if (!strcmp(p, "S_BWHEEL")) {
+        g_set_bwheel = col ? 1 : 0;
+    } else if (!strcmp(p, "S_WINDOW_BASE_DRAW")) {
+        g_set_window_base_draw = col ? 1 : 0;
+    } else if (!strcmp(p, "S_GRAPHIC")) {
+        g_set_graphic = col ? 1 : 0;
+    } else if (!strcmp(p, "S_AUTO_VOICE_CUT")) {
+        g_set_auto_voice_cut = col ? 0 : 1;
+    } else if (!strcmp(p, "S_READ_TEXT_COLOR")) {
+        g_set_read_color = col ? 1 : 0;
+    } else if (!strcmp(p, "S_VULGAR_WORD")) {
+        g_set_vulgar = col ? 1 : 0;
+    } else if (!strcmp(p, "S_SKIP")) {
+        g_set_skip = col ? 1 : 0;
+    } else if (!strcmp(p, "S_SKIP_H_STOP")) {
+        g_set_hskip = col ? 1 : 0;
+    } else if (!strcmp(p, "S_SKIP_S_STOP")) {
+        g_set_sskip = col ? 1 : 0;
+    } else if (!strcmp(p, "S_SKIP_V_STOP")) {
+        g_set_vskip = col ? 1 : 0;
+    } else if (!strcmp(p, "S_SKIP_E_STOP")) {
+        g_set_eskip = col ? 1 : 0;
+    } else if (!strcmp(p, "S_SOUND")) {
+        if (row >= 0 && row < 4) g_set_snd_on[row] = col ? 1 : 0;
+        audio_apply_user_volumes();
+    } else if (!strcmp(p, "S_SOUND_HSE")) {
+        if (row >= 0 && row < 4) g_set_hse_on[row] = col ? 1 : 0;
+        audio_apply_user_volumes();
+    } else if (!strcmp(p, "S_SOUND_HSE03")) {
+        if (row >= 0 && row < 4) g_set_hse03_on[row] = col ? 1 : 0;
+        audio_apply_user_volumes();
+    } else if (!strcmp(p, "S_VOICE_CUT")) {
+        g_set_voice_cut = col ? 1 : 0;
+    } else if (!strcmp(p, "S_FINISH_EFFECT")) {
+        g_set_finish_effect = col ? 1 : 0;
+    } else if (!strcmp(p, "S_ECSTACY_NAVI")) {
+        g_set_ecstasy[0] = col ? 1 : 0;
     }
     settings_save();
-    char msg[128];
-    snprintf(msg, sizeof(msg), "%s updated", p);
-    push_toast(msg);
-    if (getenv("SIM_TRACE")) fprintf(stderr, "[system] click %s idx=%d\\n", p, h->idx);
+    if (getenv("SIM_TRACE")) fprintf(stderr, "[system] click %s row=%d col=%d idx=%d\n", p, row, col, h->idx);
+    (void)setting_group_active;
 }
 
 static void system_click(float mx, float my) {
@@ -1598,7 +1793,11 @@ static void system_click(float mx, float my) {
         if (mx >= h->x && mx <= h->x + h->w && my >= h->y && my <= h->y + h->h) {
             if (strncmp(h->part, "SLIDE:", 6) == 0) {
                 int val = (int)((mx - h->x) * 100.0f / (float)(h->w > 0 ? h->w : 1));
-                setting_slider_set(h->part + 6, val);
+                setting_slider_set_row(h->part + 6, h->row, val);
+            } else if (strncmp(h->part, "PUSH:", 5) == 0) {
+                int val = (int)((mx - h->x) * 100.0f / (float)(h->w > 0 ? h->w : 1));
+                int idx = h->row;
+                if (idx >= 0 && idx < 8) g_set_chara_vol[idx] = val;
                 settings_save();
             } else {
                 system_activate(h);
@@ -1618,14 +1817,8 @@ static void draw_system_screen(void) {
     g_sys_hit_n = 0;
 
     UiTex *btn = ui_tex_get(g_ren, "sys_system_button_01", 0);
-    if (getenv("SIM_TRACE")) fprintf(stderr, "[system] btn=%p tex=%p w=%d h=%d\n", (void*)btn, btn ? (void*)btn->tex : NULL, btn ? btn->w : 0, btn ? btn->h : 0);
     if (!btn || !btn->tex) return;
     int n = cfg_count("SYSTEM");
-    if (getenv("SIM_TRACE")) {
-        fprintf(stderr, "[system] section entries=%d page=%d max=%d\n", n, g_sys_page, g_sys_max);
-        for (int z = 0; z < n && z < 4; z++)
-            fprintf(stderr, "[system] e%d key=%s val=%s\n", z, cfg_key_at("SYSTEM", z), cfg_val_at("SYSTEM", z));
-    }
     for (int i = 0; i < n; i++) {
         const char *key = cfg_key_at("SYSTEM", i);
         const char *val = cfg_val_at("SYSTEM", i);
@@ -1643,34 +1836,45 @@ static void draw_system_screen(void) {
         int v[24];
         for (int j = 0; j < 24; j++) {
             int idx = 3 + j;
-            if (idx < nf && f[idx][0] && strcmp(f[idx], "-") != 0)
-                v[j] = atoi(f[idx]);
-            else
-                v[j] = 0;
+            v[j] = (idx < nf && f[idx][0] && strcmp(f[idx], "-") != 0) ? atoi(f[idx]) : 0;
         }
         int x = v[0], y = v[1], a = v[2], b = v[3], w = v[4], h = v[5];
         if (strcmp(kind, "SW_GROUP") == 0) {
-            int cnt = v[6];
-            if (cnt <= 0) cnt = 1;
-            if (cnt > 24) cnt = 24;
+            int cnt = v[6] > 0 ? v[6] : 1;
+            int cols = v[7] > 0 ? v[7] : cnt;
+            if (cols > cnt) cols = cnt;
+            int rows = v[8] > 0 ? v[8] : (cnt + cols - 1) / cols;
+            if (cols * rows < cnt) rows = (cnt + cols - 1) / cols;
             int dx = v[9], dy = v[10], sdx = v[11], sdy = v[12];
+            int dx2 = v[13], dy2 = v[14], sdx2 = v[15], dsy2 = v[16];
             if (w <= 0 || h <= 0) continue;
-            for (int k = 0; k < cnt; k++) {
-                int sx = a + k * sdx, sy = b + k * sdy;
-                int ddx = x + k * dx, ddy = y + k * dy;
-                if (ddx + w > 0 && ddy + h > 0 && ddx < WIN_W && ddy < WIN_H) {
+            int active = setting_group_active(part);
+            int is_grid = (rows > 1);
+            for (int row = 0; row < rows; row++) {
+                for (int col = 0; col < cols; col++) {
+                    int k = row * cols + col;
+                    if (k >= cnt) break;
+                    int ddx = x + col * dx + row * dx2;
+                    int ddy = y + col * dy + row * dy2;
+                    int sx = a + col * sdx + row * sdx2;
+                    int sy = b + col * sdy + row * dsy2;
+                    if (ddx + w <= 0 || ddy + h <= 0 || ddx >= WIN_W || ddy >= WIN_H) continue;
+                    int act = (is_grid || active < 0) ? setting_group_row_active(part, row) : active;
+                    int sel = (act == col);
                     int hov = g_mouse_x >= (float)ddx && g_mouse_x <= (float)(ddx + w) &&
                               g_mouse_y >= (float)ddy && g_mouse_y <= (float)(ddy + h);
-                    int st = hov ? (g_mouse_down ? 2 : 1) : 0;
+                    int st = (sel || hov) ? 1 : 0;
+                    if (g_mouse_down && hov) st = 2;
                     int sy2 = sy + st * h;
                     if (sy + h > btn->h) sy2 = sy;
+                    if (sy2 + h > btn->h) sy2 = sy;
                     if (sx >= 0 && sy >= 0 && sx + w <= btn->w && sy + h <= btn->h)
                         ui_draw_crop(btn, (float)sx, (float)sy2, (float)w, (float)h,
                                      (float)ddx, (float)ddy, (float)w, (float)h);
                     if (g_sys_hit_n < 128) {
                         SysHit *hh = &g_sys_hits[g_sys_hit_n++];
                         hh->x = ddx; hh->y = ddy; hh->w = w; hh->h = h;
-                        hh->page = g_sys_page; hh->idx = k; hh->count = cnt;
+                        hh->page = g_sys_page; hh->idx = col; hh->count = cnt; hh->row = row;
                         snprintf(hh->part, sizeof(hh->part), "%s", part);
                     }
                 }
@@ -1689,30 +1893,58 @@ static void draw_system_screen(void) {
                 if (g_sys_hit_n < 128) {
                     SysHit *hh = &g_sys_hits[g_sys_hit_n++];
                     hh->x = x; hh->y = y; hh->w = w; hh->h = h;
-                    hh->page = g_sys_page; hh->idx = 0; hh->count = 1;
+                    hh->page = g_sys_page; hh->idx = 0; hh->count = 1; hh->row = 0;
                     snprintf(hh->part, sizeof(hh->part), "%s", part);
                 }
             }
         } else if (strcmp(kind, "SW_SLIDE") == 0) {
+            int rows = v[6] > 0 ? v[6] : 1;
+            int rowdy = v[10] > 0 ? v[10] : 0;
             int len = v[15] > 0 ? v[15] : 300;
-            int val = setting_slider_get(part);
-            if (val < 0) val = 0;
-            if (val > 100) val = 100;
-            int kx = x + (len - w) * val / 100;
-            if (w > 0 && h > 0) {
+            if (w <= 0 || h <= 0) continue;
+            for (int row = 0; row < rows; row++) {
+                int yy = y + row * rowdy;
+                int val = setting_slider_get_row(part, row);
+                if (val < 0) val = 0;
+                if (val > 100) val = 100;
+                int kx = x + (len - w) * val / 100;
                 int hov = g_mouse_x >= (float)x && g_mouse_x <= (float)(x + len) &&
-                          g_mouse_y >= (float)y && g_mouse_y <= (float)(y + h);
+                          g_mouse_y >= (float)yy && g_mouse_y <= (float)(yy + h);
                 int st = hov ? (g_mouse_down ? 2 : 1) : 0;
                 int b2 = b + st * h;
                 if (b + h > btn->h) b2 = b;
                 if (a >= 0 && b >= 0 && a + w <= btn->w && b + h <= btn->h)
                     ui_draw_crop(btn, (float)a, (float)b2, (float)w, (float)h,
-                                 (float)kx, (float)y, (float)w, (float)h);
+                                 (float)kx, (float)yy, (float)w, (float)h);
                 if (g_sys_hit_n < 128) {
                     SysHit *hh = &g_sys_hits[g_sys_hit_n++];
-                    hh->x = x; hh->y = y; hh->w = len; hh->h = h;
-                    hh->page = g_sys_page; hh->idx = 0; hh->count = 0;
+                    hh->x = x; hh->y = yy; hh->w = len; hh->h = h;
+                    hh->page = g_sys_page; hh->idx = 0; hh->count = rows; hh->row = row;
                     snprintf(hh->part, sizeof(hh->part), "SLIDE:%s", part);
+                }
+            }
+        } else if (strcmp(kind, "SW_PUSH") == 0) {
+            /* page 5: eight per-character voice volume sliders painted in
+               sys_system_base_05; tracks span x=795..1131, rows y=113+68*k */
+            if (strcmp(part, "S_CHARASET") != 0) continue;
+            for (int row = 0; row < 8; row++) {
+                int tx = 795, tw = 336, ty = 113 + row * 68;
+                int val = g_set_chara_vol[row];
+                if (val < 0) val = 0;
+                if (val > 100) val = 100;
+                int kx = tx + (tw - 12) * val / 100;
+                int hov = g_mouse_x >= (float)tx && g_mouse_x <= (float)(tx + tw) &&
+                          g_mouse_y >= (float)(ty - 14) && g_mouse_y <= (float)(ty + 14);
+                int st = hov ? (g_mouse_down ? 2 : 1) : 0;
+                int sy = 273 + st * 26;
+                if (sy + 26 > btn->h) sy = 273;
+                ui_draw_crop(btn, 0.0f, (float)sy, 12.0f, 26.0f,
+                             (float)kx, (float)(ty - 12), 12.0f, 26.0f);
+                if (g_sys_hit_n < 128) {
+                    SysHit *hh = &g_sys_hits[g_sys_hit_n++];
+                    hh->x = tx; hh->y = ty - 14; hh->w = tw; hh->h = 28;
+                    hh->page = g_sys_page; hh->idx = 0; hh->count = 8; hh->row = row;
+                    snprintf(hh->part, sizeof(hh->part), "PUSH:%s", part);
                 }
             }
         }
@@ -2634,7 +2866,8 @@ static void slot_ui_activate(int idx, Event *ev, int *have, int *sel,
         if (load_slot(id, ev, have, sel, auto_mode, skip_mode, ev_time, SDL_GetTicks()))
             slot_ui_close();
     } else {
-        int can = (*have && ev && (ev->type == EV_TEXT || ev->type == EV_CHOICE || ev->type == EV_WAIT));
+        int can = (*have && ev && (ev->type == EV_TEXT || ev->type == EV_CHOICE ||
+                                   ev->type == EV_WAIT || ev->type == EV_MENU));
         if (!can) { push_toast("cannot save here"); return; }
         if (save_slot(id, ev, *have, *sel)) {
             slots_reload();
@@ -2910,6 +3143,7 @@ static void ui_action(const char *action, Event *ev, int *have, int *sel,
 
 static int ext_twb_allowed(const Event *ev, int have) {
     if (!have || !ev) return 0;
+    if (g_before_title) return 0;
     if (g_sl_open || g_sys_open || g_log_open || g_text_hidden) return 0;
     if (title_menu_state(ev, have)) return 0;
     if (vm_gallery_active()) return 0;
@@ -3638,6 +3872,7 @@ int main(int argc, char **argv) {
     load_menu_cfg();
     init_save_dir(pac);
     settings_load();
+    audio_apply_user_volumes();
     display_apply();
     load_bar_buttons();
     load_side_buttons();
@@ -3782,6 +4017,15 @@ int main(int argc, char **argv) {
             case SDL_EVENT_MOUSE_WHEEL:
                 g_mouse_x = e.wheel.mouse_x; g_mouse_y = e.wheel.mouse_y;
                 dbg_input("WHEEL %+.1f @ (%.0f, %.0f)", (double)e.wheel.y, e.wheel.mouse_x, e.wheel.mouse_y);
+                if (!g_sl_open && !g_log_open && !g_sys_open && have &&
+                    (ev.type == EV_TEXT || ev.type == EV_WAIT)) {
+                    if (g_set_bwheel == 0 && e.wheel.y > 0) { g_log_open = 1; g_log_page = 0; }
+                    else if (g_set_bwheel != 0 && e.wheel.y > 0) {
+                        /* scene rewind: open backlog so the player can step
+                           back through the scene history */
+                        g_log_open = 1; g_log_page = 0;
+                    }
+                }
                 break;
             case SDL_EVENT_QUIT:
                 dbg_input("WINDOW QUIT");
@@ -3953,6 +4197,17 @@ int main(int argc, char **argv) {
                     }
                     continue;
                 }
+                /* S_RCLICK assignment: SYSTEM / hide window / skip / auto */
+                if (e.button.button == SDL_BUTTON_RIGHT && have && !g_before_title &&
+                    (ev.type == EV_TEXT || ev.type == EV_WAIT) &&
+                    !g_side_open && !title_menu_state(&ev, have)) {
+                    int rc = g_set_rclick;
+                    if (rc == 1) g_sys_open = 1;
+                    else if (rc == 2) g_text_hidden = 1;
+                    else if (rc == 3) { skip_mode = !skip_mode; if (skip_mode) auto_mode = 0; ev_time = SDL_GetTicks(); }
+                    else if (rc == 4) { auto_mode = !auto_mode; if (auto_mode) skip_mode = 0; ev_time = SDL_GetTicks(); }
+                    continue;
+                }
                 /* title top [MAPMENU] bar: consume clicks inside the top strip */
                 if (e.button.button == SDL_BUTTON_LEFT && my < (float)g_mmb_h &&
                     mapmenu_title_active(&ev, have)) {
@@ -4054,6 +4309,7 @@ int main(int argc, char **argv) {
         if (g_want_exit) break;
         if (g_want_title) {
             g_want_title = 0;
+            g_before_title = 1;
             g_mmb_press = -1;
             g_hud_press = -1;
             have = 0;
@@ -4081,12 +4337,14 @@ int main(int argc, char **argv) {
         Uint64 now = SDL_GetTicks();
         audio_pump();
         slot_ui_update(now);
+        if (title_menu_state(&ev, have)) g_before_title = 0;
         {
             /* edge menus (right side SAVE/LOAD..., bottom toolbar) work on
                every interactive screen including the map HUD (EV_WAIT);
                only title / modal / floating panels disable them */
             int ui_active = have && (ev.type == EV_TEXT || ev.type == EV_CHOICE ||
                                      ev.type == EV_MENU || ev.type == EV_WAIT) &&
+                            !g_before_title &&
                             !g_text_hidden &&
                             !g_log_open && !g_sl_open && !g_sys_open &&
                             !title_menu_state(&ev, have) && !vm_gallery_active();
@@ -4198,12 +4456,16 @@ int main(int argc, char **argv) {
                     dbg_logf("ev ", "EV_WAIT script=%s ms=%d", vm_cur_script(), ev.wait_ms);
                 if (ev.type == EV_TEXT || (ev.type == EV_CHOICE && ev.text[0])) {
                     log_push(&ev);
-                    if (ev.voice[0]) audio_on_sound(SND_VOICE_PLAY, ev.voice, 0);
+                    if (ev.voice[0]) { snprintf(g_last_voice, sizeof(g_last_voice), "%s", ev.voice); audio_on_sound(SND_VOICE_PLAY, ev.voice, 0); }
                     else audio_on_sound(SND_VOICE_STOP, NULL, 0);
-                    if (skip_mode && ev.voice[0] && g_set_vskip)
-                        skip_mode = 0;
+                if (skip_mode && ev.voice[0] && g_set_vskip)
+                    skip_mode = 0;
+                if (skip_mode && ev.type == EV_TEXT && g_set_eskip &&
+                    (strstr(ev.text, "射精") || strstr(ev.text, "イク"))) 
+                    skip_mode = 0;
                 }
-                if (ev.type == EV_CHOICE || ev.type == EV_MENU || ev.type == EV_END) {
+                if (ev.type == EV_MENU || ev.type == EV_END ||
+                    (ev.type == EV_CHOICE && g_set_sskip)) {
                     skip_mode = 0;
                 } else if (ev.type == EV_WAIT) {
                     Uint64 ms = (Uint64)ev.wait_ms;
