@@ -237,6 +237,27 @@ static int g_mouse_down;
 static int g_choice_press = -1;
 static int g_menu_press = -1;
 
+/* Responsive UI gating: some configured buttons are only drawn/clickable
+   when their context exists (VOICE needs a voice on the current line;
+   QSAVE/QLOAD and SAVE/LOAD are hidden while an EXTRA scene recollection
+   is replaying; the title LOAD item needs at least one save). */
+static const Event *g_ui_ev;
+static int g_ui_have;
+static int save_any_exists(void);
+static int title_menu_state(const Event *ev, int have);
+static int ui_action_visible(const char *action) {
+    if (!action) return 0;
+    if (strcasecmp(action, "VOICE") == 0)
+        return g_ui_have && g_ui_ev && g_ui_ev->type == EV_TEXT &&
+               g_ui_ev->voice[0] != 0;
+    if (vm_replay_active()) {
+        if (strcasecmp(action, "QSAVE") == 0 || strcasecmp(action, "QLOAD") == 0 ||
+            strcasecmp(action, "SAVE") == 0 || strcasecmp(action, "LOAD") == 0)
+            return 0;
+    }
+    return 1;
+}
+
 /* ---- toasts ---- */
 #define MAXTOAST 6
 static char g_toast[MAXTOAST][160];
@@ -625,6 +646,7 @@ static void draw_bottom_toolbar(void) {
     if (btn && btn->tex) {
         for (int i = 0; i < g_bar_n; i++) {
             BarBtn *b = &g_bar_btns[i];
+            if (!ui_action_visible(b->action)) continue;
             float by = (float)b->y + g_bottom_off;
             int hov = g_mouse_x >= (float)b->x && g_mouse_x <= (float)(b->x + b->w) &&
                       g_mouse_y >= by && g_mouse_y <= by + (float)b->h;
@@ -656,6 +678,7 @@ static void draw_persistent_toolbar(void) {
     if (!sheet || !sheet->tex) return;
     for (i = 0; i < g_ptb_n; i++) {
         BarBtn *b = &g_ptb_btns[i];
+        if (!ui_action_visible(b->action)) continue;
         int hov = g_mouse_x >= (float)b->x && g_mouse_x <= (float)(b->x + b->w) &&
                   g_mouse_y >= (float)b->y && g_mouse_y <= (float)(b->y + b->h);
         int st = hov ? ((g_ptb_press == i && g_mouse_down) ? 2 : 1) : 0;
@@ -680,6 +703,7 @@ static void draw_top_hover_menu(void) {
     if (!sheet || !sheet->tex) return;
     for (i = 0; i < g_top_n; i++) {
         BarBtn *b = &g_top_btns[i];
+        if (!ui_action_visible(b->action)) continue;
         int hov = g_mouse_y < (float)g_top_h &&
                   g_mouse_x >= (float)b->x && g_mouse_x <= (float)(b->x + b->w) &&
                   g_mouse_y >= (float)b->y && g_mouse_y <= (float)(b->y + b->h);
@@ -695,6 +719,7 @@ static int ptb_hit(float mx, float my) {
     int i;
     for (i = 0; i < g_ptb_n; i++) {
         BarBtn *b = &g_ptb_btns[i];
+        if (!ui_action_visible(b->action)) continue;
         if (mx >= (float)b->x && mx <= (float)(b->x + b->w) &&
             my >= (float)b->y && my <= (float)(b->y + b->h)) return i;
     }
@@ -706,6 +731,7 @@ static int top_hover_hit(float mx, float my) {
     if (my >= (float)g_top_h) return -1;
     for (i = 0; i < g_top_n; i++) {
         BarBtn *b = &g_top_btns[i];
+        if (!ui_action_visible(b->action)) continue;
         if (mx >= (float)b->x && mx <= (float)(b->x + b->w) &&
             my >= (float)b->y && my <= (float)(b->y + b->h)) return i;
     }
@@ -966,10 +992,19 @@ static void draw_choices(Event *ev, int sel) {
 
 /* ---------- script-driven menus (G10/0x29/0x2b/0x32/0x33/0x34) ---------- */
 static int g_um_hover = -1;
+/* title menu LOAD stays hidden until at least one save exists */
+static int menu_item_shown(const MenuItemView *it) {
+    if (!it || !it->visible) return 0;
+    if (g_ui_have && g_ui_ev && g_ui_ev->type == EV_MENU &&
+        title_menu_state(g_ui_ev, 1) &&
+        (strcasecmp(it->label, "LOAD") == 0 || strcasecmp(it->label, "\xe3\x83\xad\xe3\x83\xbc\xe3\x83\x89") == 0))
+        return save_any_exists();
+    return 1;
+}
 static int menu_clickable(int i) {
     MenuItemView it;
     if (!vm_menu_view_get(i, &it)) return 0;
-    if (!it.visible) return 0;
+    if (!menu_item_shown(&it)) return 0;
     return it.kind == 1 || it.kind == 2 || it.kind == 3 || it.kind == 6;
 }
 static int menu_hit(float mx, float my) {
@@ -1012,12 +1047,12 @@ static void draw_script_menu(void) {
     int sel_default = -1, hov_item = -1;
     for (int i = 0; i < n; i++) {
         MenuItemView tv;
-        if (!vm_menu_view_get(i, &tv) || !tv.visible) continue;
+        if (!vm_menu_view_get(i, &tv) || !menu_item_shown(&tv)) continue;
         if (tv.kind == 6 && sel_default < 0) sel_default = i;
     }
     if (hov >= 0) {
         MenuItemView hv;
-        if (vm_menu_view_get(hov, &hv) && hv.visible && hv.kind == 6) hov_item = hov;
+        if (vm_menu_view_get(hov, &hv) && menu_item_shown(&hv) && hv.kind == 6) hov_item = hov;
     }
     int active_item = (hov_item >= 0) ? hov_item : sel_default;
     /* MENU_DEF first field: optional menu background (e.g. capdata200 for
@@ -1046,7 +1081,7 @@ static void draw_script_menu(void) {
     for (int i = 0; i < n; i++) {
         MenuItemView it;
         if (!vm_menu_view_get(i, &it)) continue;
-        if (!it.visible) continue;
+        if (!menu_item_shown(&it)) continue;
         if (it.kind == 3) {
             /* G10/0x33 text/image option button: src/dst rects are given in
                the sheet's canvas coordinates.  Three stacked states:
@@ -2420,6 +2455,40 @@ static int peek_slot(int slot, char *summary, size_t sn, uint64_t *ts) {
     return 2;
 }
 
+/* at least one usable save slot exists?  Used to hide the title LOAD item
+   while the save directory is empty (official title only lists LOAD once a
+   savedata.### has been written). */
+static int save_any_exists(void) {
+    static Uint64 t_chk;
+    static int cached;
+    Uint64 now = SDL_GetTicks();
+    if (t_chk && now - t_chk < 400) return cached;
+    t_chk = now;
+    int found = 0;
+    for (int id = 1; id <= 110 && !found; id++) {
+        char dat[720];
+        slot_paths(id, dat, sizeof(dat), NULL, 0);
+        FILE *f = fopen(dat, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            if (ftell(f) > 0) found = 1;
+            fclose(f);
+        }
+    }
+    if (!found) {
+        char dat[720];
+        slot_paths(QUICK_SLOT, dat, sizeof(dat), NULL, 0);
+        FILE *f = fopen(dat, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            if (ftell(f) > 0) found = 1;
+            fclose(f);
+        }
+    }
+    cached = found;
+    return found;
+}
+
 static int load_slot(int slot, Event *ev, int *have, int *sel,
                      int *auto_mode, int *skip_mode, Uint64 *ev_time, Uint64 now) {
     char dat[720], bmp[720];
@@ -3169,6 +3238,7 @@ static void side_menu_close_immediate(void) {
 static int side_menu_hit(float mx, float my) {
     for (int i = 0; i < g_side_n; i++) {
         SideBtn *b = &g_side_btns[i];
+        if (!ui_action_visible(b->action)) continue;
         int vw = b->x + b->w > WIN_W ? WIN_W - b->x : b->w;
         if (mx >= b->x && mx < b->x + vw && my >= b->y && my < b->y + b->h)
             return i;
@@ -3179,6 +3249,7 @@ static int side_menu_hit(float mx, float my) {
 static void side_menu_click(void) {
     if (g_side_hover < 0 || g_side_hover >= g_side_n) return;
     const char *a = g_side_btns[g_side_hover].action;
+    if (!ui_action_visible(a)) return;
     if (strcasecmp(a, "SAVE") == 0) {
         side_menu_close_immediate();
         slot_ui_open(2);
@@ -3357,6 +3428,7 @@ static void draw_side_menu(void) {
     if (btn && btn->tex) {
         for (int i = 0; i < g_side_n; i++) {
             SideBtn *b = &g_side_btns[i];
+            if (!ui_action_visible(b->action)) continue;
             int row = (i == g_side_hover) ? (g_side_pressed ? 2 : 1) : 0;
             float sy = (float)b->sy + (float)(row * b->h);
             ui_draw_crop(btn, (float)b->sx, sy, (float)b->w, (float)b->h,
@@ -4000,6 +4072,7 @@ int main(int argc, char **argv) {
 
     while (running) {
         SDL_Event e;
+        g_ui_ev = &ev; g_ui_have = have;
         ui_tex_frame_tick();
         if (g_inj_n) inject_pump(SDL_GetTicks());
         while (SDL_PollEvent(&e)) {
@@ -4337,6 +4410,7 @@ int main(int argc, char **argv) {
                                     ev.type == EV_MENU || ev.type == EV_WAIT)) {
                     for (int bi = 0; bi < g_bar_n; bi++) {
                         BarBtn *b = &g_bar_btns[bi];
+                        if (!ui_action_visible(b->action)) continue;
                         float by = (float)b->y + g_bottom_off;
                         if (mx >= b->x && mx <= b->x + b->w &&
                             my >= by && my <= by + b->h) {
@@ -4436,6 +4510,7 @@ int main(int argc, char **argv) {
         Uint64 now = SDL_GetTicks();
         audio_pump();
         slot_ui_update(now);
+        g_ui_ev = &ev; g_ui_have = have;
         if (title_menu_state(&ev, have)) g_before_title = 0;
         {
             /* edge menus (right side SAVE/LOAD..., bottom toolbar) work on
@@ -4510,7 +4585,7 @@ int main(int argc, char **argv) {
             want_menu = -1;
             MenuItemView it;
             int ok = 0;
-            if (vm_menu_view_get(mi, &it)) {
+            if (vm_menu_view_get(mi, &it) && menu_item_shown(&it)) {
                 if (it.click_se[0]) audio_on_sound(SND_SE_PLAY, it.click_se, 0);
                 int cs = vm_item_cap_slot();
                 if (cs >= 0) on_vm_capture(cs);

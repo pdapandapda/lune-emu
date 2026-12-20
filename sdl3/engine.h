@@ -86,6 +86,7 @@ int  vm_cg_percent(void);
 int  vm_cg_seen_total(int *seen, int *total);
 int  vm_rnd_val(void);
 int  vm_gallery_active(void);
+int  vm_replay_active(void); /* HSCENE scene replaying from EXTRA gallery */
 int  vm_gallery_count(void);
 int  vm_gallery_item(int i, int *type, int *x1, int *y1, int *x2, int *y2,
                      char *names, size_t nsz);

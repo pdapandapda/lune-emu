@@ -904,3 +904,16 @@ swap 后小端）。官方样本：`N0_0100_013` = (16,15,29) 对应首指令 `h
   005→显示 004；OFF 时清除不显示；count=1 时只到 1）；ECSTASY 状态写入 lune_system.cfg 持久化。
 - 射精時の画面効果：OFF 时抑制白色 0x0191 射精闪光（持续非零的载荷；map 事件的零时长 0191 保留）
   与 `SEH_E_*` 射精音。
+
+## 按钮响应式显示 (v3.23)
+
+原版工具栏/侧栏/标题菜单会按当前上下文隐藏某些按钮，不只是「禁言禁用」而是根本不显示；
+模拟器此前把所有配置按钮恒常绘制。现已按运行时状态过滤绘制与点击（`ui_action_visible`）：
+- 工具栏 VOICE：仅在当前事件是带语音的对白（`EV_TEXT` 且 `ev.voice` 非空）时出现；旁白/无语音行隐藏。
+- 回想播放（EXTRA シーン鑑賞点开缩略图重播脚本）：`vm_replay_active()` 跟踪暂停的 view 脚本栈帧，
+  QSAVE/QLOAD 从底栏消失、SAVE/LOAD 从侧栏/顶栏消失；脚本 RET 回 view 或回到标题/画廊后恢复。
+- 标题菜单 LOAD：存档目录为空（无 savedata.001-100/101-110/999）时标题项 LOAD 不绘制、不可点
+  （`save_any_exists()`，400ms 缓存），有任一存档即恢复。
+实测 2018 版：空存档点标题 LOAD 无反应、有 savedata.001 打开 LOAD 界面；回想播放 02_05 语音行
+底栏显示 BACKLOG AUTO SKIP VOICE SYSTEM CLEAR（有 VOICE、无 QSAVE/QLOAD），顶栏仅
+SYSTEM/TITLE/END（无 SAVE/LOAD）；正常剧情顶栏含 SAVE/LOAD，且 VOICE 仅语音行出现。

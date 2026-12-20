@@ -316,6 +316,8 @@ static int g_gal_active;
 static int g_gal_yield;      /* set by G40/0x3c; G10 GOTO yields one frame */
 static char g_gal_nav[64];
 static char g_gal_scene[64];   /* pending type-0x14 HS scene replay name */
+static int g_replay_active;    /* HSCENE scene is replaying on top of view */
+static int g_replay_base_sp;    /* stack depth of the paused view script */
 /* G10/0x33 0x1010 slot anchors (the 5 item circles) and icon entry ordinal:
    the 0x33 0x0021 icon definitions cycle through these anchors (copy 1..5) */
 static int g_anchor_x[20], g_anchor_y[20], g_anchor_n;
@@ -778,6 +780,7 @@ static int stack_pop(void) {
     g_sp--;
     g_cur = g_stack[g_sp].s;
     g_ip = g_stack[g_sp].ip;
+    if (g_replay_active && g_sp <= g_replay_base_sp) g_replay_active = 0;
     return 1;
 }
 
@@ -1452,6 +1455,8 @@ int vm_set_entry(const char *name) {
     g_gal_n = 0;
     g_gal_nav[0] = 0;
     g_gal_scene[0] = 0;
+    g_replay_active = 0;
+    g_replay_base_sp = 0;
     anim_clear();
     vm_menu_clear();
     g_glow_cb = 0;
@@ -1536,6 +1541,7 @@ int vm_cg_seen_total(int *seen, int *total) {
 }
 int vm_rnd_val(void) { return g_rnd_val[0]; }
 int vm_gallery_active(void) { return g_gal_active; }
+int vm_replay_active(void) { return g_replay_active; }
 int vm_gallery_count(void) { return g_gal_n; }
 int vm_gallery_item(int i, int *type, int *x1, int *y1, int *x2, int *y2,
                     char *names, size_t nsz) {
@@ -1604,6 +1610,8 @@ const char *vm_gallery_take_scene(void) {
     g_gal_yield = 0;
     g_gal_n = 0;
     g_gal_nav[0] = 0;
+    g_replay_active = 1;
+    g_replay_base_sp = g_sp;
     return nm;
 }
 static void gallery_clear_items(void) { g_gal_n = 0; }
@@ -2806,6 +2814,7 @@ int vm_next(Event *ev) {
                 }
                 g_gal_active = 1;
                 g_gal_yield = 1;       /* G10 GOTO at loop end yields one frame */
+                g_replay_active = 0;
             } else if (in->op == 0x0046 && n >= 10) {
                 if (g_gal_n < (int)(sizeof(g_gal_items) / sizeof(g_gal_items[0]))) {
                     GalItem *g = &g_gal_items[g_gal_n];
@@ -2853,6 +2862,7 @@ int vm_next(Event *ev) {
                 g_gal_n = 0;
                 g_gal_nav[0] = 0;
                 g_gal_scene[0] = 0;
+                g_replay_active = 0;
                 if (getenv("SIM_TRACE")) fprintf(stderr, "[gallery] close\n");
             } else if (in->op == 0x0018) {
                 /* 引き継ぎ用セーブ画面 (INHERITSAVE sys_inherit_save_*):
