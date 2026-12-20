@@ -212,8 +212,18 @@ static int seen_set_hsc(const char *name, int on) {
     g_seen_hsc[i].on = on ? 1 : 0;
     return 1;
 }
+static int seen_get_hsc(const char *name) {
+    seen_load();
+    int i = seen_find(g_seen_hsc, g_seen_hsc_n, name);
+    return i >= 0 ? (g_seen_hsc[i].on != 0) : 0;
+}
 static void seen_mark_cg(const char *name) {
     if (name && name[0]) (void)seen_set_cg(name, 1);
+}
+/* Starting a script by name marks its [HSC] scene entry as viewed
+   (official 0x425ac0 calls 0x42e000 after a successful load). */
+static void seen_mark_hsc(const char *name) {
+    if (name && name[0]) (void)seen_set_hsc(name, 1);
 }
 static int g_rnd_val[2];   /* G50/0x1e random % n (two small slots) */
 static int g_rnd_n;
@@ -230,6 +240,7 @@ static char g_gal_assets[4][64];
 static int g_gal_active;
 static int g_gal_yield;      /* set by G40/0x3c; G10 GOTO yields one frame */
 static char g_gal_nav[64];
+static char g_gal_scene[64];   /* pending type-0x14 HS scene replay name */
 /* G10/0x33 0x1010 slot anchors (the 5 item circles) and icon entry ordinal:
    the 0x33 0x0021 icon definitions cycle through these anchors (copy 1..5) */
 static int g_anchor_x[20], g_anchor_y[20], g_anchor_n;
@@ -639,7 +650,10 @@ static int decode_utf8(const uint8_t *data, uint32_t len, char *out, size_t outs
 
 static Script *load_script(const char *name) {
     for (int i = 0; i < g_nscripts; i++)
-        if (ci_eq(g_scripts[i].name, name)) return &g_scripts[i];
+        if (ci_eq(g_scripts[i].name, name)) {
+            seen_mark_hsc(g_scripts[i].name);
+            return &g_scripts[i];
+        }
     int ei = find_ent(name);
     if (ei < 0) { fprintf(stderr, "[warn] script not found: %s\n", name); return NULL; }
     if (g_nscripts >= 512) return NULL;
@@ -664,6 +678,7 @@ static Script *load_script(const char *name) {
     }
     sc->ins = ins;
     sc->n_ins = n;
+    seen_mark_hsc(name);
     return sc;
 }
 
@@ -1355,6 +1370,7 @@ int vm_set_entry(const char *name) {
     g_gal_yield = 0;
     g_gal_n = 0;
     g_gal_nav[0] = 0;
+    g_gal_scene[0] = 0;
     anim_clear();
     vm_menu_clear();
     g_glow_cb = 0;
@@ -1477,9 +1493,37 @@ int vm_gallery_click(int mx, int my) {
             if (getenv("SIM_TRACE")) fprintf(stderr, "[gallery] click CG %s\n", g->names);
             return 1; /* fullscreen viewer pending a real reference capture */
         }
+        if (g->type == 20) {
+            /* HSCENE entry: unlocked -> replay script by name (official
+               0x900110 click -> 0x425aa0 push + 0x425ac0 start); locked ->
+               swallow the click. */
+            int seen = seen_get_hsc(g->names);
+            g->seen = seen ? 1 : 0;
+            if (!seen) {
+                if (getenv("SIM_TRACE")) fprintf(stderr, "[gallery] scene locked %s\n", g->names);
+                return 1;
+            }
+            snprintf(g_gal_scene, sizeof(g_gal_scene), "%s", g->names);
+            if (getenv("SIM_TRACE")) fprintf(stderr, "[gallery] scene replay %s\n", g->names);
+            return 1;
+        }
         return 1;
     }
     return 0;
+}
+/* Consume the pending HSCENE replay request set by vm_gallery_click().
+   Returns the script name and tears down the gallery modal so the host can
+   vm_call_script() it on top of the paused view script. */
+const char *vm_gallery_take_scene(void) {
+    static char nm[64];
+    if (!g_gal_scene[0]) return NULL;
+    snprintf(nm, sizeof(nm), "%s", g_gal_scene);
+    g_gal_scene[0] = 0;
+    g_gal_active = 0;
+    g_gal_yield = 0;
+    g_gal_n = 0;
+    g_gal_nav[0] = 0;
+    return nm;
 }
 static void gallery_clear_items(void) { g_gal_n = 0; }
 static void gallery_parse_names(char *dst, size_t dsz, const char *src) {
@@ -2590,6 +2634,7 @@ int vm_next(Event *ev) {
                 /* gallery page setup: 4 comma-separated asset names */
                 g_char_n = 0; anim_clear();
                 gallery_clear_items();
+                g_gal_scene[0] = 0;
                 char *sp = (char *)raw + 4;
                 for (int k = 0; k < 4; k++) {
                     char *c = strchr(sp, ',');
@@ -2634,6 +2679,12 @@ int vm_next(Event *ev) {
                         if (getenv("SIM_TRACE"))
                             fprintf(stderr, "[gallery] cell type10 (%d,%d)-(%d,%d) %d/%d\n",
                                     g->x1, g->y1, g->x2, g->y2, seen, tot);
+                    } else if (g->type == 20) {
+                        g->seen = seen_get_hsc(g->names) ? 1 : 0;
+                        g->total = 1;
+                        if (getenv("SIM_TRACE"))
+                            fprintf(stderr, "[gallery] cell type20 (%d,%d)-(%d,%d) %s seen=%d\n",
+                                    g->x1, g->y1, g->x2, g->y2, g->names, g->seen);
                     }
                     g_gal_n++;
                 }
@@ -2642,6 +2693,7 @@ int vm_next(Event *ev) {
                 g_gal_yield = 0;
                 g_gal_n = 0;
                 g_gal_nav[0] = 0;
+                g_gal_scene[0] = 0;
                 if (getenv("SIM_TRACE")) fprintf(stderr, "[gallery] close\n");
             } else if (in->op == 0x0018) {
                 /* 引き継ぎ用セーブ画面 (INHERITSAVE sys_inherit_save_*):

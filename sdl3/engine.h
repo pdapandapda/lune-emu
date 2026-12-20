@@ -92,6 +92,7 @@ int  vm_gallery_item(int i, int *type, int *x1, int *y1, int *x2, int *y2,
 const char *vm_gallery_asset(int i);
 int  vm_gallery_counts(int i, int *seen, int *total);
 int  vm_gallery_click(int mx, int my);
+const char *vm_gallery_take_scene(void);
 void vm_set_capture_cb(void (*cb)(int slot));
 void vm_set_internal_load_cb(int (*cb)(int slot));
 int  vm_dummy_block(void);

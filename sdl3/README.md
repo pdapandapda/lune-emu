@@ -826,3 +826,23 @@ swap 后小端）。官方样本：`N0_0100_013` = (16,15,29) 对应首指令 `h
   `G_Roulette02=roulette02`（24×202 指针）、`G_Roulette_Pos=576,106`、`ClickStartWait=1500`。
   已用 `ui_tex_get` 加载这两张官方资产按坐标绘制，指针绕轮心缓出旋转 5 圈并按
   `<=7/>95→-5`、`<=0x24→-10`、`<=0x4d→-15`、其余 `→-20` 落点（与 90_ROULETTE 扣减分支一致）。
+
+
+## EXTRA MEMORY / HSCENE 场景回想补齐 (v3.18)
+
+用官方 exe（`EXTRA -> MEMORY`、空进度与 MEMORY COMPLETE 100% 两态截图）对照修正：
+
+- `G40/0046` type `0x14`（20）是 HSCENE 场景回想格（`G40/003c` 页面 `hsmodeXX / hsmodeXX_on`）。
+  - 解锁判定：官方点击对象 `0x900110` 用 `0x42e0a0` 查 `[HSC]` 已读表（86 条）；`G50/0004`
+    标记与 `G50/0003` 全开/全关沿用现有 `seen` 表。
+  - 绘制：锁定格覆盖 `asset[0]`（`nodata`，与官方空进度截图一致）；解锁格保留底图灰白缩略图，
+    悬停时从 `asset[3]`（`hsmodeXX_on`）裁切彩色高亮；`hsmodeXX` 页面不再绘制右上角 CG 完成率
+    （官方 0x4400b0 只在 CG 页显示；之前错误显示 `0`/`100`）。
+  - 点击：已解锁把脚本名排入 `g_gal_scene`，`vm_gallery_take_scene()` 关闭画廊模态，主循环
+    `vm_call_script(name)` 压入 view 当前帧后重播该场景脚本（对应官方 `0x41eeb9 -> 0x425aa0 ->
+    0x425ac0`）；锁定格吞掉点击。场景 `RET` 后回到 view 的 `HSCMODEXX` 循环重建列表。
+- 自动已读：对齐官方 `0x425ac0` 成功加载脚本后调用 `0x42e000`，在 `load_script()` 中调用
+  `seen_mark_hsc(name)`，凡是 `[HSC]` 表内脚本启动即标记已读（主篇/EXTRA 都生效）。
+- 验证：空进度进 `MEMORY` 11 格全部 `NO DATA` 与官方截图一致；100% 后为灰白缩略图、无右上数字，
+  NEXT 翻到第 2 页正常；点击第 1 页 `N1_0031_001`、第 2 页 `N1_0032_014` 均进入场景并显示
+  背景/立绘/旁白；`PREVIOUS/RETURN/NEXT` 悬停高亮与跳转正常。

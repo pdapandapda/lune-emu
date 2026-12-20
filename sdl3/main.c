@@ -3419,6 +3419,22 @@ static void draw_gallery(void) {
             draw_text_font(g_font_gal, lab,
                            (float)(x1 + g_vcfg.count_xoff),
                            (float)(y1 + g_vcfg.count_yoff), col);
+        } else if (tp == 20) {
+            /* HSCENE (scene recollection) thumbnail:
+               locked -> asset[0] nodata tile over the cell (official
+                         0x440654 fallback blit);
+               unlocked -> bright crop from the page _on asset (official
+                           0x900110 scene object, name registered for click). */
+            int seen = 0, total = 0;
+            vm_gallery_counts(i, &seen, &total);
+            if (seen) {
+                if (hov && on && on->tex)
+                    ui_draw_crop(on, (float)x1, (float)y1, (float)w, (float)h,
+                                 (float)x1, (float)y1, (float)w, (float)h);
+            } else if (nd && nd->tex) {
+                ui_draw_crop(nd, 0.0f, 0.0f, (float)nd->w, (float)nd->h,
+                             (float)x1, (float)y1, (float)w, (float)h);
+            }
         } else if (tp == 1) {
             if (hov && on && on->tex)
                 ui_draw_crop(on, (float)x1, (float)y1, (float)w, (float)h,
@@ -3455,7 +3471,10 @@ static void draw_gallery(void) {
         }
         return;
     }
-    /* completion percentage drawn with the sys_number 0-9 digit atlas */
+    /* completion percentage drawn with the sys_number 0-9 digit atlas.
+       Official 0x4400b0 only paints it for CG gallery pages; HSCENE
+       pages (hsmodeXX) show no counter in the top-right corner. */
+    if (base_n && strncmp(base_n, "hsmode", 6) == 0) return;
     int pct = vm_cg_percent();
     if (pct < 0) pct = 0;
     if (pct > 999) pct = 999;
@@ -3924,6 +3943,13 @@ int main(int argc, char **argv) {
                     if (e.button.button == SDL_BUTTON_LEFT &&
                         (gal_open_at(mx, my) || vm_gallery_click(mx, my))) {
                         have = 0; want_advance = 0;
+                        const char *gs = vm_gallery_take_scene();
+                        if (gs && gs[0]) {
+                            if (vm_call_script(gs))
+                                ev_time = SDL_GetTicks();
+                            else
+                                push_toast("Scene not found");
+                        }
                     }
                     continue;
                 }
