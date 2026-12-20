@@ -812,3 +812,17 @@ swap 后小端）。官方样本：`N0_0100_013` = (16,15,29) 对应首指令 `h
   UseItem 写 `savedata.996`、遇到 `dummy_button` 阻塞层并正常进入 UseItem00；`90_05_end` 到 `G40/0018`
   显示继承槽位并写出 `inheritdata.002`；`90_ROULETTE` 显示 1500ms 旋转轮盘；`view` 正确建立画廊格。
   README 进度表已更新为 88/88 完整实现。
+
+
+## 轮盘 / 画廊 UI 对齐官方原版 (v3.17)
+
+- 直接运行官方旧作 exe（`/tmp/offtest` + xclick 窗口级点击）抓取 EXTRA → CG GALLERY 参考：
+  - 锁定页 `cgmode01` + 每格 `nodata` 与模拟器原实现一致；100% 解锁后底图缩略图、达成率 100%、page:1/4、
+    PREVIOUS/RETURN/NEXT 与原实现吻合。
+  - 官方格子进度文字为 `seen/total`（无补齐空格），已改 `%d/%d`。
+  - 官方点击已读格进入**纯全屏 CG、无任何提示文字**的查看器；模拟器改为 `ui_file_layers("fm_*")`
+    分层拼接全屏绘制，单差分点击/右键/ESC 关闭，多差分点击/左右键切换；实测首格画面与官方查看器截图逐像素一致。
+- 轮盘参考 `_roulette_select` 宏：`G_Roulette01=roulette01`（644×484，扇区标 -5/-10/-15/-20）、
+  `G_Roulette02=roulette02`（24×202 指针）、`G_Roulette_Pos=576,106`、`ClickStartWait=1500`。
+  已用 `ui_tex_get` 加载这两张官方资产按坐标绘制，指针绕轮心缓出旋转 5 圈并按
+  `<=7/>95→-5`、`<=0x24→-10`、`<=0x4d→-15`、其余 `→-20` 落点（与 90_ROULETTE 扣减分支一致）。

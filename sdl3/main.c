@@ -827,26 +827,51 @@ static void draw_inherit_ui(Event *ev, int sel) {
 }
 
 static void draw_roulette_ui(int elapsed, int result, const char *name) {
-    SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 150);
-    SDL_FRect full = { 0, 0, (float)WIN_W, (float)WIN_H };
-    SDL_RenderFillRect(g_ren, &full);
-    int cx = 640, cy = 360;
-    SDL_SetRenderDrawColor(g_ren, 24, 28, 44, 240);
-    SDL_FRect box = { (float)(cx - 180), (float)(cy - 120), 360.0f, 240.0f };
-    SDL_RenderFillRect(g_ren, &box);
-    SDL_SetRenderDrawColor(g_ren, 255, 210, 90, 255);
-    SDL_RenderRect(g_ren, &box);
-    int spinning = elapsed < 900;
-    int shown = spinning ? (int)((elapsed * 37 / 7) % 100) : result;
-    char t[64];
-    snprintf(t, sizeof(t), "%s", (name && name[0]) ? name : "ROULETTE");
-    draw_text(t, (float)(cx - 90), (float)(cy - 90), (SDL_Color){255, 240, 200, 255});
-    char num[16];
-    snprintf(num, sizeof(num), "%02d", shown);
-    draw_text(num, (float)(cx - 45), (float)(cy - 35), (SDL_Color){255, 255, 255, 255});
-    draw_text(spinning ? "回転中..." : "決定", (float)(cx - 40), (float)(cy + 60),
-              (SDL_Color){220, 224, 235, 255});
+    (void)name;
+    /* Official macro _roulette_select[ROULETTE1]:
+       G_Roulette01=roulette01 (644x484 wheel), G_Roulette02=roulette02
+       (24x202 needle), G_Roulette_Pos=576,106, ClickStartWait=1500ms. */
+    const float gx = 576.0f, gy = 106.0f;
+    UiTex *wheel = ui_tex_get(g_ren, "roulette01", 0);
+    if (wheel && wheel->tex) {
+        SDL_SetTextureBlendMode(wheel->tex, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureAlphaMod(wheel->tex, 255);
+        SDL_FRect dst = { gx, gy, (float)wheel->w, (float)wheel->h };
+        SDL_RenderTexture(g_ren, wheel->tex, NULL, &dst);
+    } else {
+        /* fallback if asset pack is missing */
+        SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(g_ren, 24, 28, 44, 235);
+        SDL_FRect box = { gx, gy, 644.0f, 484.0f };
+        SDL_RenderFillRect(g_ren, &box);
+        SDL_SetRenderDrawColor(g_ren, 255, 210, 90, 255);
+        SDL_RenderRect(g_ren, &box);
+    }
+    /* Needle pivots on the small orb at its top and swings around the wheel
+       centre; ease-out over ClickStartWait=1500ms, landing in the sector
+       matching the rolled penalty tier (<=7/ >95, <=36, <=77, rest). */
+    UiTex *pin = ui_tex_get(g_ren, "roulette02", 0);
+    if (pin && pin->tex) {
+        float cx = gx + 322.0f, cy = gy + 242.0f;
+        float t = (float)elapsed / 1500.0f;
+        if (t < 0) t = 0;
+        if (t > 1) t = 1;
+        float ease = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+        int seg = (result <= 0x07 || result > 0x5f) ? 0 :
+                  (result <= 0x24) ? 1 : (result <= 0x4d) ? 2 : 3;
+        /* pointer base angle points down (6 o'clock); land on the sector
+           labels painted in roulette01: -5(top), -10(right), -15(bottom-left),
+           -20(top-left). */
+        static const float sector[4] = { 180.0f, 270.0f, 45.0f, 135.0f };
+        float angle = (5.0f * 360.0f + sector[seg]) * ease;
+        SDL_SetTextureBlendMode(pin->tex, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureAlphaMod(pin->tex, 255);
+        SDL_FRect pd = { cx - (float)pin->w * 0.5f, cy - 12.0f,
+                         (float)pin->w, (float)pin->h };
+        SDL_FPoint piv = { (float)pin->w * 0.5f, 12.0f };
+        SDL_RenderTextureRotated(g_ren, pin->tex, NULL, &pd, angle, &piv,
+                                 SDL_FLIP_NONE);
+    }
 }
 
 static void draw_choices(Event *ev, int sel) {
@@ -3313,6 +3338,18 @@ static const char *gal_view_current(void) {
     return nm;
 }
 
+static int gal_view_variant_count(void) {
+    const char *p = g_gal_view_names;
+    int n = 0;
+    while (p && *p) {
+        n++;
+        const char *c = strchr(p, ',');
+        if (!c) break;
+        p = c + 1;
+    }
+    return n > 0 ? n : 1;
+}
+
 static int gal_open_at(float mx, float my) {
     int n = vm_gallery_count();
     for (int i = n - 1; i >= 0; i--) {
@@ -3375,7 +3412,7 @@ static void draw_gallery(void) {
                              (float)x1, (float)y1, (float)w, (float)h);
             }
             char lab[32];
-            snprintf(lab, sizeof(lab), "%2d/%2d", seen, total);
+            snprintf(lab, sizeof(lab), "%d/%d", seen, total);
             unsigned c = g_vcfg.count_color;
             SDL_Color col = { (Uint8)((c >> 16) & 0xff), (Uint8)((c >> 8) & 0xff),
                               (Uint8)(c & 0xff), 255 };
@@ -3389,22 +3426,33 @@ static void draw_gallery(void) {
         }
     }
     if (g_gal_view) {
+        /* Official viewer: pure fullscreen CG, no overlaid chrome. */
         SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255);
         SDL_FRect full = { 0, 0, (float)WIN_W, (float)WIN_H };
         SDL_RenderFillRect(g_ren, &full);
         const char *vn = gal_view_current();
-        UiTex *vt = (vn && vn[0]) ? ui_tex_get(g_ren, vn, 0) : NULL;
-        if (vt && vt->tex) {
-            float sx = (float)WIN_W / (float)vt->w;
-            float sy = (float)WIN_H / (float)vt->h;
-            float sc = sx < sy ? sx : sy;
-            float dw = (float)vt->w * sc, dh = (float)vt->h * sc;
-            SDL_FRect dst = { ((float)WIN_W - dw) / 2.0f, ((float)WIN_H - dh) / 2.0f, dw, dh };
-            SDL_SetTextureAlphaMod(vt->tex, 255);
-            SDL_RenderTexture(g_ren, vt->tex, NULL, &dst);
+        if (vn && vn[0]) {
+            char layers[4][64];
+            int nl = ui_file_layers(vn, layers);
+            if (nl > 0) {
+                UiTex *first = ui_tex_get(g_ren, layers[0], 0);
+                float cw = (first && first->cw > 0) ? (float)first->cw : (float)WIN_W;
+                float chh = (first && first->ch > 0) ? (float)first->ch : (float)WIN_H;
+                float scx = (float)WIN_W / cw, scy = (float)WIN_H / chh;
+                for (int li = 0; li < nl; li++) {
+                    UiTex *lt = ui_tex_get(g_ren, layers[li], 0);
+                    if (!lt || !lt->tex) continue;
+                    SDL_SetTextureAlphaMod(lt->tex, 255);
+                    ui_draw_crop(lt, 0, 0, (float)lt->w, (float)lt->h,
+                                 (float)lt->px * scx, (float)lt->pt * scy,
+                                 (float)lt->w * scx, (float)lt->h * scy);
+                }
+            } else {
+                UiTex *vt = ui_tex_get(g_ren, vn, 0);
+                if (vt && vt->tex)
+                    ui_draw_scaled(vt, 0, 0, (float)WIN_W, (float)WIN_H);
+            }
         }
-        if (!(vn && vn[0])) draw_text("(image unavailable)", 520, 340, (SDL_Color){230,230,230,255});
-        draw_text("[クリック] 差分切替  [右クリック/ESC] 戻る", 390, 680, (SDL_Color){230, 230, 230, 255});
         return;
     }
     /* completion percentage drawn with the sys_number 0-9 digit atlas */
@@ -3767,8 +3815,10 @@ int main(int argc, char **argv) {
                 }
                 if (vm_gallery_active() && g_gal_view) {
                     if (k == SDLK_ESCAPE) g_gal_view = 0;
-                    else if (k == SDLK_RIGHT || k == SDLK_SPACE) g_gal_view_variant++;
-                    else if (k == SDLK_LEFT && g_gal_view_variant > 0) g_gal_view_variant--;
+                    else if (k == SDLK_RIGHT || k == SDLK_SPACE) {
+                        if (gal_view_variant_count() > 1) g_gal_view_variant++;
+                        else g_gal_view = 0;
+                    } else if (k == SDLK_LEFT && g_gal_view_variant > 0) g_gal_view_variant--;
                     continue;
                 }
                 if (k == SDLK_L) { g_log_open = 1; g_log_page = 0; continue; }
@@ -3862,9 +3912,13 @@ int main(int argc, char **argv) {
                     continue;
                 }
                 if (vm_gallery_active()) {
+                    if (getenv("SIM_TRACE")) fprintf(stderr, "[gallery] mouse btn=%d at %.0f,%.0f view=%d\n", e.button.button, mx, my, g_gal_view);
                     if (g_gal_view) {
                         if (e.button.button == SDL_BUTTON_RIGHT) g_gal_view = 0;
-                        else if (e.button.button == SDL_BUTTON_LEFT) g_gal_view_variant++;
+                        else if (e.button.button == SDL_BUTTON_LEFT) {
+                            if (gal_view_variant_count() > 1) g_gal_view_variant++;
+                            else g_gal_view = 0;
+                        }
                         continue;
                     }
                     if (e.button.button == SDL_BUTTON_LEFT &&
