@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdio.h>
 
-typedef enum { EV_NONE = 0, EV_TEXT, EV_CHOICE, EV_MENU, EV_END, EV_WAIT, EV_STATUS } EvType;
+typedef enum { EV_NONE = 0, EV_TEXT, EV_CHOICE, EV_MENU, EV_END, EV_WAIT, EV_STATUS, EV_INHERIT } EvType;
 
 typedef struct {
     EvType type;
@@ -93,6 +93,12 @@ const char *vm_gallery_asset(int i);
 int  vm_gallery_counts(int i, int *seen, int *total);
 int  vm_gallery_click(int mx, int my);
 void vm_set_capture_cb(void (*cb)(int slot));
+void vm_set_internal_load_cb(int (*cb)(int slot));
+int  vm_dummy_block(void);
+int  vm_roulette_state(int *elapsed_ms, int *result, const char **name);
+int  vm_inherit_pending(void);
+void vm_inherit_resolve(int slot);
+int  vm_internal_restore(const unsigned char *buf, uint32_t len);
 void vm_set_asset_size_cb(void (*cb)(const char *name, int *w, int *h));
 int  vm_flash_get(float *r, float *g, float *b, float *alpha);
 int  vm_shake_get(float *dx, float *dy);

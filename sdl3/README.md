@@ -793,3 +793,22 @@ swap 后小端）。官方样本：`N0_0100_013` = (16,15,29) 对应首指令 `h
 - 验证：教程地图 HUD 分别写出的 `savedata.995` / `savedata.996` 均为 42,631 字节，当前帧/变量/BG 与点击前一致
   （如 `N1_0031_011 (28,27,57)`、`$glo[40]=50`、`BG0100_g`）；普通 QSAVE 回归正常（42,631 字节 + 27,702 字节 BMP）。
 - 尚未完成：`G10/0008` 的读档恢复分支（对照 `0x452d00` 读回 `995~997` 的 VM/场景状态）与状态画面联动。
+
+
+## 剩余部分实现项全部关闭 (v3.16)
+
+- `G10/0008` 内部快照回读：`main.c` 的 `on_internal_load(slot)` 读取 `savedata.995~997` 并调用
+  `vm_internal_restore()` 恢复 `$glo/$map`、BG、TIME、BGM；arg=3 仍返回 `EV_STATUS` 保持剪影模态与调用栈。
+- `G40/0018` 引き継ぎ存档：新增 `EV_INHERIT` 阻塞事件；`draw_inherit_ui()` 绘制 5×2 槽位（`inheritdata.%03d`），
+  支持鼠标/方向键/Enter/ESC；选择后写出官方 42,631 字节继承档并 `vm_inherit_resolve()` 继续脚本。
+- `G40/002a`：按 `0x42dc60` 修正为 `$var[bank][idx] == 0` 判真（置 `g40_bd`，否则 `g40_c1`）。
+- `G10/005e`：摇出结果后返回 1500ms `EV_WAIT`，`draw_roulette_ui()` 绘制旋转数字轮盘与结果。
+- `G20/0066`：解析后置 `g_dummy_block` 透明阻挡，HUD/画布点击被屏蔽；BG/`0x0c8`/`0x0cb` 清除时复位。
+- `G20/0008`：FX 时长取参数 5（`title1=10000ms`、`eyecatch=2000ms`），高图纵向平移/普通图淡入按该时长执行。
+- `G40/003c/0046`：画廊 modal 状态下主循环消费输入并阻塞推进；新增 `g_gal_view` 全屏 CG 查看器，
+  已读格点击打开，点击/左右键切差分，右键/ESC 返回。
+- `G10/0007`：对齐 `0x4275fa`，清 `g_sp` 与菜单等待状态；`G00/0014` 清 carry 文本元数据。
+- 验证：教程 HUD status 写入 `savedata.995` 后 `G10/0008 arg=3` 回读 `loaded=1` 且剪影模态保持；
+  UseItem 写 `savedata.996`、遇到 `dummy_button` 阻塞层并正常进入 UseItem00；`90_05_end` 到 `G40/0018`
+  显示继承槽位并写出 `inheritdata.002`；`90_ROULETTE` 显示 1500ms 旋转轮盘；`view` 正确建立画廊格。
+  README 进度表已更新为 88/88 完整实现。

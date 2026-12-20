@@ -90,6 +90,10 @@ static uint64_t g_flash_t0;
 static int g_shake_mode, g_shake_strength;
 static uint64_t g_shake_t0;
 static void (*g_capture_cb)(int slot);
+static int (*g_internal_load_cb)(int slot);
+static int g_dummy_block;
+static int g_roulette_active, g_roulette_result, g_roulette_t0;
+static char g_roulette_name[64];
 /* G40 auxiliary in-game object toggles decoded from exe 0x42b680:
    op 0x28 -> object 0x200101 (0x7a05b5), op 0x29/0x2a -> 0x200102
    (0x7a05b9/bd/c1), op 0x2c completion check (0x5a6bd8/d9),
@@ -787,6 +791,11 @@ int vm_call_script(const char *name) {
     g_finished = 0;
     if (getenv("SIM_TRACE")) fprintf(stderr, "[call] host -> %s\n", name);
     return 1;
+}
+int vm_inherit_pending(void) { return g40_inherit_pending; }
+void vm_inherit_resolve(int slot) {
+    g40_inherit_pending = 0;
+    if (getenv("SIM_TRACE")) fprintf(stderr, "[vm] G40/0018 inherit resolved slot=%d\n", slot);
 }
 
 static void do_goto(Ins *in, int push, int cond) {
@@ -1493,6 +1502,15 @@ int vm_hud_rect(int which, int *x, int *y, int *w, int *h) {
 }
 int vm_item_cap_slot(void) { return g_item_cap_slot; }
 void vm_set_capture_cb(void (*cb)(int slot)) { g_capture_cb = cb; }
+void vm_set_internal_load_cb(int (*cb)(int slot)) { g_internal_load_cb = cb; }
+int vm_dummy_block(void) { return g_dummy_block; }
+int vm_roulette_state(int *elapsed_ms, int *result, const char **name) {
+    if (!g_roulette_active) return 0;
+    if (elapsed_ms) *elapsed_ms = (int)(mono_ms() - (uint64_t)g_roulette_t0);
+    if (result) *result = g_roulette_result;
+    if (name) *name = g_roulette_name;
+    return 1;
+}
 
 /* active full-screen flash from G20/0x0190 / 0x0191: returns 1 while active */
 int vm_flash_get(float *r, float *g, float *b, float *alpha) {
@@ -1667,6 +1685,7 @@ static void parse_gfx(Ins *in) {
         if (in->op != 0x0002) {
             anim_clear();
             g_char_n = 0;
+            g_dummy_block = 0;
         }
         int name_off = (in->op == 0x0001) ? 3 : 2;
         if ((int)n > name_off) {
@@ -1697,6 +1716,7 @@ static void parse_gfx(Ins *in) {
            layer in harness/tool UI (TakeItem00 / miniscenario2).  No visual
            asset or text, so record it for trace without disturbing layers. */
         int layer = (n > 6) ? (tmp[6] & 0xff) + 5 : 5;
+        g_dummy_block = 1;
         int f0 = n >= 5 ? (int16_t)(tmp[3] | (tmp[4] << 8)) : 0;
         int f1 = n >= 7 ? (int16_t)(tmp[5] | (tmp[6] << 8)) : 0;
         int f2 = n >= 9 ? (int16_t)(tmp[7] | (tmp[8] << 8)) : 0;
@@ -1713,6 +1733,7 @@ static void parse_gfx(Ins *in) {
            [229]/[230], 0xc8 at [234] one ms later and the slides are shown
            over the narration that follows. */
         g_char_n = 0;
+        g_dummy_block = 0;
         anim_clear();   /* exe 0x429d59 calls 0x41a990: same 10 layer slots as 0x6e */
     } else if (in->op == 0x0008) {
         /* special effect / eyecatch layer: 6 u16 args + image name at +12 */
@@ -1734,6 +1755,7 @@ static void parse_gfx(Ins *in) {
         char *sp = (char *)tmp + 3;
         if (*sp == ',') sp++;
         memset(g_chars, 0, sizeof(g_chars));
+        g_dummy_block = 0;
         anim_clear();   /* exe 0x42a09c calls 0x41a990 before laying out the new case */
         for (int k = 0; k < cnt; k++) {
             char *comma = strchr(sp, ',');
@@ -2280,6 +2302,7 @@ int vm_deserialize(FILE *f, Event *ev, int *have, int *sel) {
 
 int vm_next(Event *ev) {
     memset(ev, 0, sizeof(*ev));
+    g_roulette_active = 0;
     for (int iter = 0; iter < 20000; iter++) {
         if (g_finished || !g_cur) { ev->type = EV_END; return 1; }
         if (g_ip >= g_cur->n_ins) {
@@ -2345,10 +2368,13 @@ int vm_next(Event *ev) {
             if (in->op == 0x14) {
                 /* MSG_FLAG (exe 0x426547): clears message/backlog metadata for
                    N+1 lines (start.txt uses it once when starting a new game);
-                   not a text instruction */
+                   not a text instruction.  Reset our carried text metadata. */
+                int lines = in->dlen > 0 ? nibswap(in->data[0]) : 0;
+                g_text_carry = 0;
+                g_carry_speaker[0] = 0;
+                g_carry_text[0] = 0;
                 if (getenv("SIM_TRACE"))
-                    fprintf(stderr, "[vm] G00/0014 msg flag (raw byte0=%d)\n",
-                            in->dlen > 0 ? nibswap(in->data[0]) : 0);
+                    fprintf(stderr, "[vm] G00/0014 msg flag lines=%d carry cleared\n", lines + 1);
                 continue;
             }
             if (in->op == 0x51) {
@@ -2453,8 +2479,11 @@ int vm_next(Event *ev) {
                 }
             }
             else if (in->op == 0x07) {
-                /* reset gallery/extra input field (exe 0x4275fa no arg) */
-                if (getenv("SIM_TRACE")) fprintf(stderr, "[vm] G10/0007 reset\n");
+                /* exe 0x4275fa: call-stack depth [VM+0xb90] = 0. */
+                g_sp = 0;
+                g_menu_waiting = 0;
+                g_menu_pending = 0;
+                if (getenv("SIM_TRACE")) fprintf(stderr, "[vm] G10/0007 clear stack depth\n");
             }
             else if (in->op == 0x08) {
                 /* internal snapshot save (exe 0x426d63): arg 1..3 selects
@@ -2468,8 +2497,11 @@ int vm_next(Event *ev) {
                 if (n > 0) swap_into(in->data, n, raw);
                 int which = (n >= 2) ? (int)(raw[0] | (raw[1] << 8)) : (int)raw[0];
                 int slot = (which == 1) ? 997 : (which == 2) ? 996 : (which == 3) ? 995 : 0;
+                int loaded = 0;
+                if (slot && g_internal_load_cb) loaded = g_internal_load_cb(slot);
                 if (getenv("SIM_TRACE"))
-                    fprintf(stderr, "[vm] G10/0008 internal save arg=%d slot=%03d\n", which, slot);
+                    fprintf(stderr, "[vm] G10/0008 internal snapshot arg=%d slot=%03d loaded=%d\n",
+                            which, slot, loaded);
                 if (which == 3) {
                     ev->type = EV_STATUS;
                     g_text_carry = 0;
@@ -2492,8 +2524,15 @@ int vm_next(Event *ev) {
                 anim_clear();
                 int roll = rand() % 100;
                 g_vars[1][0] = (uint8_t)roll; /* $glo[0] */
+                snprintf(g_roulette_name, sizeof(g_roulette_name), "%s", nm);
+                g_roulette_result = roll;
+                g_roulette_t0 = (int)mono_ms();
+                g_roulette_active = 1;
                 if (getenv("SIM_TRACE"))
-                    fprintf(stderr, "[roulette] %s -> $glo[0]=%d (visual pending)\n", nm, roll);
+                    fprintf(stderr, "[roulette] %s -> $glo[0]=%d spin 1500ms\n", nm, roll);
+                ev->type = EV_WAIT;
+                ev->wait_ms = 1500;
+                return 1;
             }
             else if (in->op == 0x14) {
                 if (parse_choice(in, ev) > 0) {
@@ -2606,10 +2645,12 @@ int vm_next(Event *ev) {
                 if (getenv("SIM_TRACE")) fprintf(stderr, "[gallery] close\n");
             } else if (in->op == 0x0018) {
                 /* 引き継ぎ用セーブ画面 (INHERITSAVE sys_inherit_save_*):
-                   exe 0x43b150 opens the carry-over save chooser; records the
-                   request so the host can present/skip it (90_05_end). */
+                   exe 0x43b150 opens the carry-over save chooser. */
                 g40_inherit_pending = 1;
                 if (getenv("SIM_TRACE")) fprintf(stderr, "[vm] G40/0018 inherit save chooser\n");
+                ev->type = EV_INHERIT;
+                g_text_carry = 0;
+                return 1;
             } else if (in->op == 0x0028) {
                 /* toggle object 0x200101 (exe 0x42b7b1 -> 0x420350) */
                 g40_ui1_on = (n > 0 && raw[0] != 0);
@@ -2630,7 +2671,8 @@ int vm_next(Event *ev) {
                     int bank = n > 1 ? raw[1] : 0;
                     int idx = n > 3 ? (int)(raw[2] | (raw[3] << 8)) : 0;
                     int v = (bank >= 1 && bank <= 7) ? vm_var_get(bank, idx) : 0;
-                    if (v != 0) g40_bd = 1; else g40_c1 = 1;
+                    /* exe 0x42dc60: op 0 (==) compares $var[bank][idx] with 0 */
+                    if (v == 0) g40_bd = 1; else g40_c1 = 1;
                     g40_ui2_on = 1;
                     if (getenv("SIM_TRACE"))
                         fprintf(stderr, "[vm] G40/002a cond bank=%d idx=%d v=%d -> ui2=1\n",
@@ -3013,6 +3055,32 @@ static uint32_t official_script_evid(Script *sc) {
         return a | (b << 8);
     }
     return 0;
+}
+
+/* Restore presentation/global state from an internal snapshot archive
+   (savedata.995..997). Internal snapshots are taken before entering HUD
+   sub-scenes; keep the live VM frame/call stack and modal UI layers so the
+   current script can finish its own screen flow. */
+int vm_internal_restore(const unsigned char *buf, uint32_t len) {
+    if (!buf || len < OFF_SAVE_LEN) return 0;
+    memcpy(g_vars[1], buf + 0x190, (size_t)g_vbank_size[1]);
+    memcpy(g_vars[2], buf + 0x290, (size_t)g_vbank_size[2]);
+    char bn[129];
+    memcpy(bn, buf + 0x0e74, 128); bn[128] = 0;
+    if (bn[0] && strcmp(bn, "bl") != 0 && strcmp(bn, "wh") != 0)
+        snprintf(g_bg_name, sizeof(g_bg_name), "%s", bn);
+    char tn[33];
+    memcpy(tn, buf + 0x62fe + 0xf10, 32); tn[32] = 0;
+    if (tn[0]) {
+        snprintf(g_time_name, sizeof(g_time_name), "%s", tn);
+        g_time_show = off_rd32(buf + 0x62fe + 0xf30) ? 1 : 0;
+    } else {
+        g_time_name[0] = 0; g_time_show = 0;
+    }
+    char bgm[129];
+    memcpy(bgm, buf + 0x5e06, 128); bgm[128] = 0;
+    if (bgm[0] && g_snd_cb) g_snd_cb(SND_BGM_PLAY, bgm, 0);
+    return 1;
 }
 
 /* Write the engine-owned fields into an official-format slot buffer that

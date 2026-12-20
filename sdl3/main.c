@@ -776,6 +776,79 @@ static void draw_dialogue_text(const Event *ev) {
     }
 }
 
+static int peek_inherit_slot(int slot, char *summary, size_t sn);
+static int commit_inherit_slot(int slot, const char *summary_hint);
+
+static int inherit_slot_at(float mx, float my) {
+    /* 5 columns x 2 rows grid (INHERITSAVE: 10 slots) */
+    int gx = 90, gy = 150, cw = 220, ch = 230, gap = 12;
+    for (int i = 0; i < 10; i++) {
+        int cx = gx + (i % 5) * (cw + gap);
+        int cy = gy + (i / 5) * (ch + gap);
+        if (mx >= cx && mx <= cx + cw && my >= cy && my <= cy + ch) return i;
+    }
+    return -1;
+}
+
+static void draw_inherit_ui(Event *ev, int sel) {
+    (void)ev;
+    SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 190);
+    SDL_FRect full = { 0, 0, (float)WIN_W, (float)WIN_H };
+    SDL_RenderFillRect(g_ren, &full);
+    draw_text("引き継ぎ用データの保存先を選択", 430, 95, (SDL_Color){255, 240, 200, 255});
+    int gx = 90, gy = 150, cw = 220, ch = 230, gap = 12;
+    for (int i = 0; i < 10; i++) {
+        int cx = gx + (i % 5) * (cw + gap);
+        int cy = gy + (i / 5) * (ch + gap);
+        char sum[240] = "";
+        int has = peek_inherit_slot(i, sum, sizeof(sum));
+        SDL_SetRenderDrawColor(g_ren, 28, 34, 48, 230);
+        SDL_FRect r = { (float)cx, (float)cy, (float)cw, (float)ch };
+        SDL_RenderFillRect(g_ren, &r);
+        SDL_Color bd = (i == sel) ? (SDL_Color){255, 210, 90, 255} : (SDL_Color){130, 140, 160, 255};
+        SDL_SetRenderDrawColor(g_ren, bd.r, bd.g, bd.b, 255);
+        SDL_RenderRect(g_ren, &r);
+        char no[32];
+        snprintf(no, sizeof(no), "No.%03d", i);
+        draw_text(no, (float)(cx + 12), (float)(cy + 12), bd);
+        if (has) {
+            char cut[40] = "";
+            size_t l = strlen(sum);
+            if (l > 26) { l = 26; while (l > 0 && ((unsigned char)sum[l] & 0xc0) == 0x80) l--; }
+            memcpy(cut, sum, l); cut[l] = 0;
+            draw_text(cut, (float)(cx + 12), (float)(cy + 48), (SDL_Color){230, 230, 230, 255});
+            draw_text("（上書き）", (float)(cx + 12), (float)(cy + 78), (SDL_Color){180, 180, 180, 255});
+        } else {
+            draw_text("空き", (float)(cx + 12), (float)(cy + 48), (SDL_Color){160, 170, 190, 255});
+        }
+    }
+    draw_text("[クリック/ENTER] 保存  [ESC/右クリック] やめる", 380, 655, (SDL_Color){220, 224, 235, 255});
+}
+
+static void draw_roulette_ui(int elapsed, int result, const char *name) {
+    SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 150);
+    SDL_FRect full = { 0, 0, (float)WIN_W, (float)WIN_H };
+    SDL_RenderFillRect(g_ren, &full);
+    int cx = 640, cy = 360;
+    SDL_SetRenderDrawColor(g_ren, 24, 28, 44, 240);
+    SDL_FRect box = { (float)(cx - 180), (float)(cy - 120), 360.0f, 240.0f };
+    SDL_RenderFillRect(g_ren, &box);
+    SDL_SetRenderDrawColor(g_ren, 255, 210, 90, 255);
+    SDL_RenderRect(g_ren, &box);
+    int spinning = elapsed < 900;
+    int shown = spinning ? (int)((elapsed * 37 / 7) % 100) : result;
+    char t[64];
+    snprintf(t, sizeof(t), "%s", (name && name[0]) ? name : "ROULETTE");
+    draw_text(t, (float)(cx - 90), (float)(cy - 90), (SDL_Color){255, 240, 200, 255});
+    char num[16];
+    snprintf(num, sizeof(num), "%02d", shown);
+    draw_text(num, (float)(cx - 45), (float)(cy - 35), (SDL_Color){255, 255, 255, 255});
+    draw_text(spinning ? "回転中..." : "決定", (float)(cx - 40), (float)(cy + 60),
+              (SDL_Color){220, 224, 235, 255});
+}
+
 static void draw_choices(Event *ev, int sel) {
     g_n_choice_rects = 0;
     if (ev->nopts <= 0) return;
@@ -1736,6 +1809,9 @@ static void slot_paths(int slot, char *dat, size_t dn, char *bmp, size_t bn) {
     if (dat && dn) snprintf(dat, dn, "%ssavedata.%03d", g_save_dir, slot);
     if (bmp && bn) snprintf(bmp, bn, "%ssavedata%03d.bmp", g_save_dir, slot);
 }
+static void inherit_path(int slot, char *dat, size_t dn) {
+    if (dat && dn) snprintf(dat, dn, "%sinheritdata.%03d", g_save_dir, slot);
+}
 
 static int wr_u32f(FILE *f, uint32_t v) {
     unsigned char b[4] = { (unsigned char)v, (unsigned char)(v >> 8),
@@ -1859,12 +1935,9 @@ static void save_summary_text(Event *ev, char *summary, size_t sz) {
     utf8_trunc(summary, 84);
 }
 
-/* Write the official 42,631-byte slot archive for `slot` from current VM state.
-   Used both by the normal save UI and by engine-internal snapshots 995..997. */
-static int write_official_slot_file(int slot, const char *summary, int backup) {
+/* Write an official 42,631-byte archive from current VM state to `dat`. */
+static int write_official_path(const char *dat, const char *summary, int backup) {
     mkdir(g_save_dir, 0777);
-    char dat[720];
-    slot_paths(slot, dat, sizeof(dat), NULL, 0);
     if (backup) backup_foreign_save(dat);
     FILE *f = fopen(dat, "wb");
     if (!f) return 0;
@@ -1883,9 +1956,31 @@ static int write_official_slot_file(int slot, const char *summary, int backup) {
     }
     if (fclose(f) != 0) ok = 0;
     if (getenv("SIM_TRACE"))
-        fprintf(stderr, "[save] slot=%d file=%s official=%u bg=%s bgm=%s sum=%s\n",
-                slot, dat, OFF_SAVE_LEN, vm_bg_name(), audio_bgm_name(),
+        fprintf(stderr, "[save] file=%s ok=%d official=%u bg=%s bgm=%s sum=%s\n",
+                dat, ok, OFF_SAVE_LEN, vm_bg_name(), audio_bgm_name(),
                 summary ? summary : "");
+    return ok;
+}
+
+static int write_official_slot_file(int slot, const char *summary, int backup) {
+    char dat[720];
+    slot_paths(slot, dat, sizeof(dat), NULL, 0);
+    return write_official_path(dat, summary, backup);
+}
+
+static int on_internal_load(int slot) {
+    char dat[720];
+    slot_paths(slot, dat, sizeof(dat), NULL, 0);
+    FILE *f = fopen(dat, "rb");
+    if (!f) return 0;
+    unsigned char *buf = malloc(OFF_SAVE_LEN);
+    int ok = 0;
+    if (buf && fread(buf, 1, OFF_SAVE_LEN, f) == OFF_SAVE_LEN)
+        ok = vm_internal_restore(buf, OFF_SAVE_LEN);
+    free(buf);
+    fclose(f);
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[snapshot] internal restore slot=%03d ok=%d\n", slot, ok);
     return ok;
 }
 
@@ -1914,6 +2009,34 @@ static int save_slot(int slot, Event *ev, int have, int sel) {
         fprintf(stderr, "[save] have=%d ev=%d\n", have, ev ? (int)ev->type : -1);
     push_toast("Q.save ok");
     return 1;
+}
+
+static int peek_inherit_slot(int slot, char *summary, size_t sn) {
+    char dat[720];
+    inherit_path(slot, dat, sizeof(dat));
+    FILE *f = fopen(dat, "rb");
+    if (!f) return 0;
+    unsigned char hdr[16], rb[0x180];
+    if (fread(hdr, 1, 16, f) != 16) { fclose(f); return 0; }
+    memset(rb, 0, sizeof(rb));
+    size_t rn = fread(rb, 1, sizeof(rb), f);
+    fclose(f);
+    if (summary && sn) {
+        vm_cp932_to_utf8(rb, (int)rn, summary, sn);
+        if (!summary[0]) snprintf(summary, sn, "(inheritedata)");
+    }
+    return 1;
+}
+
+static int commit_inherit_slot(int slot, const char *summary_hint) {
+    char dat[720];
+    inherit_path(slot, dat, sizeof(dat));
+    char summary[240] = "";
+    snprintf(summary, sizeof(summary), "%s", (summary_hint && summary_hint[0]) ? summary_hint : "inherit data");
+    int ok = write_official_path(dat, summary, 0);
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[snapshot] inherit save slot=%03d ok=%d file=%s\n", slot, ok, dat);
+    return ok;
 }
 
 /* returns 0 = none, 1 = recognized save, 2 = foreign/old save */
@@ -3165,6 +3288,51 @@ static void inject_pump(Uint64 now) {
      - 達成率 number: floor(seen CG / total [HCG] * 100) printed "%3d" using
        sys_number digit cells (VIEW_CG_PERCENT x,y; VIEW_NUMBER_SIZE w,h);
        label and % sign are baked in the page asset. */
+static int g_gal_view;
+static char g_gal_view_names[1400];
+static int g_gal_view_variant;
+
+static const char *gal_view_current(void) {
+    static char nm[96];
+    const char *p = g_gal_view_names;
+    int want = g_gal_view_variant, k = 0;
+    while (p && *p) {
+        const char *c = strchr(p, ',');
+        size_t l = c ? (size_t)(c - p) : strlen(p);
+        if (k == want) {
+            if (l >= sizeof(nm)) l = sizeof(nm) - 1;
+            memcpy(nm, p, l); nm[l] = 0;
+            while (l > 0 && (nm[l-1] == ' ' || nm[l-1] == '\r')) nm[--l] = 0;
+            return nm;
+        }
+        k++;
+        if (!c) break;
+        p = c + 1;
+    }
+    nm[0] = 0;
+    return nm;
+}
+
+static int gal_open_at(float mx, float my) {
+    int n = vm_gallery_count();
+    for (int i = n - 1; i >= 0; i--) {
+        int tp = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        char nm[1400] = "";
+        if (!vm_gallery_item(i, &tp, &x1, &y1, &x2, &y2, nm, sizeof(nm))) continue;
+        if (tp != 10 || x2 <= x1 || y2 <= y1) continue;
+        if (mx < (float)x1 || mx > (float)x2 || my < (float)y1 || my > (float)y2) continue;
+        int seen = 0, total = 0;
+        vm_gallery_counts(i, &seen, &total);
+        if (seen <= 0) return 1; /* locked cell: consume click */
+        snprintf(g_gal_view_names, sizeof(g_gal_view_names), "%s", nm);
+        g_gal_view_variant = 0;
+        g_gal_view = 1;
+        if (getenv("SIM_TRACE")) fprintf(stderr, "[gallery] open viewer %s\n", nm);
+        return 1;
+    }
+    return 0;
+}
+
 static void draw_gallery(void) {
     if (!vm_gallery_active()) return;
     const char *base_n = vm_gallery_asset(2);
@@ -3219,6 +3387,25 @@ static void draw_gallery(void) {
                 ui_draw_crop(on, (float)x1, (float)y1, (float)w, (float)h,
                              (float)x1, (float)y1, (float)w, (float)h);
         }
+    }
+    if (g_gal_view) {
+        SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255);
+        SDL_FRect full = { 0, 0, (float)WIN_W, (float)WIN_H };
+        SDL_RenderFillRect(g_ren, &full);
+        const char *vn = gal_view_current();
+        UiTex *vt = (vn && vn[0]) ? ui_tex_get(g_ren, vn, 0) : NULL;
+        if (vt && vt->tex) {
+            float sx = (float)WIN_W / (float)vt->w;
+            float sy = (float)WIN_H / (float)vt->h;
+            float sc = sx < sy ? sx : sy;
+            float dw = (float)vt->w * sc, dh = (float)vt->h * sc;
+            SDL_FRect dst = { ((float)WIN_W - dw) / 2.0f, ((float)WIN_H - dh) / 2.0f, dw, dh };
+            SDL_SetTextureAlphaMod(vt->tex, 255);
+            SDL_RenderTexture(g_ren, vt->tex, NULL, &dst);
+        }
+        if (!(vn && vn[0])) draw_text("(image unavailable)", 520, 340, (SDL_Color){230,230,230,255});
+        draw_text("[クリック] 差分切替  [右クリック/ESC] 戻る", 390, 680, (SDL_Color){230, 230, 230, 255});
+        return;
     }
     /* completion percentage drawn with the sys_number 0-9 digit atlas */
     int pct = vm_cg_percent();
@@ -3310,6 +3497,7 @@ static void draw_vm_overlays(int hide_hud, int hide_icons, int hide_time) {
    the map HUD is shown outside menus (G50/0xca..0xcd; scripts 90_MAP00). */
 static int g_hud_press = -1;
 static int hud_button_hit(float mx, float my, const Event *ev, int have) {
+    if (vm_dummy_block()) return -1; /* G20/0x66 transparent click blocker active */
     if (g_sl_open || g_sys_open || g_log_open || g_text_hidden) return -1;
     if (have && ev && (ev->type == EV_TEXT || ev->type == EV_STATUS || ev->type == EV_CHOICE))
         return -1; /* hidden with text / while a modal screen is up */
@@ -3393,6 +3581,7 @@ int main(int argc, char **argv) {
     { const char *sw = getenv("SIM_WIN_STYLE"); if (sw && *sw) vm_set_win_style(atoi(sw)); }
     vm_set_info_cb(push_toast);
     vm_set_capture_cb(on_vm_capture);
+    vm_set_internal_load_cb(on_internal_load);
     vm_set_asset_size_cb(asset_size_cb);
     audio_init(pac);
     vm_set_sound_cb(audio_on_sound);
@@ -3576,7 +3765,31 @@ int main(int argc, char **argv) {
                     if (k == SDLK_END) { g_log_page = 0; continue; }
                     continue;
                 }
+                if (vm_gallery_active() && g_gal_view) {
+                    if (k == SDLK_ESCAPE) g_gal_view = 0;
+                    else if (k == SDLK_RIGHT || k == SDLK_SPACE) g_gal_view_variant++;
+                    else if (k == SDLK_LEFT && g_gal_view_variant > 0) g_gal_view_variant--;
+                    continue;
+                }
                 if (k == SDLK_L) { g_log_open = 1; g_log_page = 0; continue; }
+                if (have && ev.type == EV_INHERIT) {
+                    if (k == SDLK_ESCAPE) {
+                        vm_inherit_resolve(-1);
+                        have = 0; sel = 0;
+                    } else if (k == SDLK_LEFT) { if (sel % 5 > 0) sel--; }
+                    else if (k == SDLK_RIGHT) { if (sel % 5 < 4) sel++; }
+                    else if (k == SDLK_UP) { if (sel >= 5) sel -= 5; }
+                    else if (k == SDLK_DOWN) { if (sel < 5) sel += 5; }
+                    else if (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE) {
+                        char sm[240] = "";
+                        save_summary_text(&ev, sm, sizeof(sm));
+                        if (commit_inherit_slot(sel, sm)) push_toast("inheritedata save ok");
+                        else push_toast("inheritedata save failed");
+                        vm_inherit_resolve(sel);
+                        have = 0; sel = 0;
+                    }
+                    continue;
+                }
                 if (have && ev.type == EV_STATUS) {
                     /* status overlay: ESC dismisses, other keys ignored */
                     if (k == SDLK_ESCAPE) status_overlay_dismiss(&ev, &have, &sel);
@@ -3621,6 +3834,24 @@ int main(int argc, char **argv) {
                     continue;
                 }
                 if (g_text_hidden) { g_text_hidden = 0; continue; }
+                if (vm_dummy_block()) continue; /* transparent blocking layer */
+                if (have && ev.type == EV_INHERIT) {
+                    if (e.button.button == SDL_BUTTON_RIGHT) {
+                        vm_inherit_resolve(-1);
+                        have = 0; sel = 0;
+                    } else if (e.button.button == SDL_BUTTON_LEFT) {
+                        int si = inherit_slot_at(mx, my);
+                        if (si >= 0) {
+                            char sm[240] = "";
+                            save_summary_text(&ev, sm, sizeof(sm));
+                            int ok = commit_inherit_slot(si, sm);
+                            push_toast(ok ? "inheritedata save ok" : "inheritedata save failed");
+                            vm_inherit_resolve(si);
+                            have = 0; sel = 0;
+                        }
+                    }
+                    continue;
+                }
                 if (have && ev.type == EV_STATUS) {
                     /* status (侵食度) overlay is modal: only right-click
                        dismisses it, left clicks are swallowed */
@@ -3631,7 +3862,13 @@ int main(int argc, char **argv) {
                     continue;
                 }
                 if (vm_gallery_active()) {
-                    if (e.button.button == SDL_BUTTON_LEFT && vm_gallery_click(mx, my)) {
+                    if (g_gal_view) {
+                        if (e.button.button == SDL_BUTTON_RIGHT) g_gal_view = 0;
+                        else if (e.button.button == SDL_BUTTON_LEFT) g_gal_view_variant++;
+                        continue;
+                    }
+                    if (e.button.button == SDL_BUTTON_LEFT &&
+                        (gal_open_at(mx, my) || vm_gallery_click(mx, my))) {
                         have = 0; want_advance = 0;
                     }
                     continue;
@@ -3958,9 +4195,13 @@ int main(int argc, char **argv) {
                 }
                 UiTex *ft = ui_tex_get(g_ren, fxn, 0);
                 if (ft && ft->tex) {
+                    const int *fa = vm_fx_args();
+                    /* args[5] is the effect duration in ms (title1=10000,
+                       eyecatch=2000); args[0] is the mode. */
+                    float dur = (fa && fa[5] > 0) ? (float)fa[5] : 1500.0f;
                     float el = (float)(tnow - g_fx_t0);
                     if (ft->h > WIN_H + 8) {
-                        float p = el / 1500.0f;
+                        float p = el / dur;
                         if (p < 0) p = 0;
                         if (p > 1) p = 1;
                         float sh = (float)ft->h * ((float)WIN_W / (float)ft->w);
@@ -3970,7 +4211,8 @@ int main(int argc, char **argv) {
                         SDL_FRect dst = { 0, yoff, (float)WIN_W, sh };
                         SDL_RenderTexture(g_ren, ft->tex, NULL, &dst);
                     } else {
-                        float p = el / 250.0f;
+                        float fd = dur < 400.0f ? dur : 400.0f;
+                        float p = el / fd;
                         if (p < 0) p = 0;
                         if (p > 1) p = 1;
                         draw_bg_layer(1, ft, p);
@@ -4113,7 +4355,13 @@ int main(int argc, char **argv) {
         if (g_top_n > 0 && ext_twb_allowed(&ev, have) &&
             g_mouse_y < (float)g_top_h)
             draw_top_hover_menu();
-        if (vm_gallery_active()) draw_gallery();
+        if (vm_gallery_active()) { draw_gallery(); }
+        else g_gal_view = 0;
+        {
+            int rp = 0, rr = 0; const char *rn = "";
+            if (vm_roulette_state(&rp, &rr, &rn)) draw_roulette_ui(rp, rr, rn);
+        }
+        if (have && ev.type == EV_INHERIT) draw_inherit_ui(&ev, sel);
 
         if (g_sl_open == 2 && g_sl_need_thumb) {
             if (g_sl_thumbsrc) SDL_DestroySurface(g_sl_thumbsrc);
