@@ -780,3 +780,16 @@ swap 后小端）。官方样本：`N0_0100_013` = (16,15,29) 对应首指令 `h
 - `G40/0x2a` 条件按模拟器变量库近似（bank/idx 仍可能与 exe 0x42dc60 参数语义有差异）。
 - 调用栈帧第二字段语义、场景记录 `+0x25` 非零情况（官方恒0）、正在播放的一次性 SE/语音名
   尚未写入音频快照。
+
+
+## 内部快照写盘 (v3.15)
+
+- 按 exe `0x4527f0`（内部存档写函数，`ret 8`：arg1=槽位，arg2=0 普通 `savedata.%03d` / 1 `inheritdata.%03d`）实现内部快照归档：
+  `savedata.995/996/997` 与普通槽位同为 42,631 字节官方格式，但不生成缩略图，也不进入 LOAD 列表。
+- `main.c` 抽出 `write_official_slot_file()` 与 `save_summary_text()`，普通存读档和内部快照共用同一套头/CP932 摘要/`vm_official_fill()`；
+  新增 `save_internal_snapshot(slot, ev)`。
+- 接入时机与官方前置快照一致：点击地图 HUD 的 UseItem 按钮进入 `miniscenario2` 前写 `savedata.996`，
+  点击 status 按钮进入 `miniscenario3` 前写 `savedata.995`（`997` 预留）。trace 输出 `[snapshot] internal save slot=... ok=...`。
+- 验证：教程地图 HUD 分别写出的 `savedata.995` / `savedata.996` 均为 42,631 字节，当前帧/变量/BG 与点击前一致
+  （如 `N1_0031_011 (28,27,57)`、`$glo[40]=50`、`BG0100_g`）；普通 QSAVE 回归正常（42,631 字节 + 27,702 字节 BMP）。
+- 尚未完成：`G10/0008` 的读档恢复分支（对照 `0x452d00` 读回 `995~997` 的 VM/场景状态）与状态画面联动。

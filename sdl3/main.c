@@ -1843,34 +1843,38 @@ static uint64_t off_time_unix(const unsigned char *p) {
     return t > 0 ? (uint64_t)t : 0;
 }
 
-static int save_slot(int slot, Event *ev, int have, int sel) {
-    mkdir(g_save_dir, 0777);
-    char dat[720], bmp[720];
-    slot_paths(slot, dat, sizeof(dat), bmp, sizeof(bmp));
-    backup_foreign_save(dat);
-    FILE *f = fopen(dat, "wb");
-    if (!f) { push_toast("Q.save failed"); return 0; }
-    char summary[240] = "";
+static void save_summary_text(Event *ev, char *summary, size_t sz) {
     if (ev && ev->type == EV_TEXT) {
-        if (ev->speaker[0]) snprintf(summary, sizeof(summary), "%s: %s", ev->speaker, ev->text);
-        else snprintf(summary, sizeof(summary), "%s", ev->text);
+        if (ev->speaker[0]) snprintf(summary, sz, "%s: %s", ev->speaker, ev->text);
+        else snprintf(summary, sz, "%s", ev->text);
     } else if (ev && ev->type == EV_CHOICE) {
-        snprintf(summary, sizeof(summary), "%s", ev->nopts > 0 ? ev->opt_text[0] : "");
+        snprintf(summary, sz, "%s", ev->nopts > 0 ? ev->opt_text[0] : "");
     } else if (ev && ev->type == EV_WAIT) {
-        snprintf(summary, sizeof(summary), "%s", vm_cur_script());
+        snprintf(summary, sz, "%s", vm_cur_script());
     } else if (ev && ev->type == EV_MENU) {
-        snprintf(summary, sizeof(summary), "TITLE");
+        snprintf(summary, sz, "TITLE");
     } else {
-        snprintf(summary, sizeof(summary), "%s", vm_cur_script());
+        snprintf(summary, sz, "%s", vm_cur_script());
     }
     utf8_trunc(summary, 84);
+}
+
+/* Write the official 42,631-byte slot archive for `slot` from current VM state.
+   Used both by the normal save UI and by engine-internal snapshots 995..997. */
+static int write_official_slot_file(int slot, const char *summary, int backup) {
+    mkdir(g_save_dir, 0777);
+    char dat[720];
+    slot_paths(slot, dat, sizeof(dat), NULL, 0);
+    if (backup) backup_foreign_save(dat);
+    FILE *f = fopen(dat, "wb");
+    if (!f) return 0;
     unsigned char *buf = malloc(OFF_SAVE_LEN);
     int ok = 0;
     if (buf) {
         memcpy(buf, g_off_tmpl, OFF_SAVE_LEN);
         off_systime_now(buf);
         memset(buf + 0x10, 0, 0x180);
-        vm_utf8_to_cp932(summary, (char *)buf + 0x10, 0x180);
+        vm_utf8_to_cp932(summary ? summary : "", (char *)buf + 0x10, 0x180);
         char bgm[64] = "";
         snprintf(bgm, sizeof(bgm), "%s", audio_bgm_name());
         vm_official_fill(buf, OFF_SAVE_LEN, bgm);
@@ -1878,12 +1882,36 @@ static int save_slot(int slot, Event *ev, int have, int sel) {
         free(buf);
     }
     if (fclose(f) != 0) ok = 0;
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[save] slot=%d file=%s official=%u bg=%s bgm=%s sum=%s\n",
+                slot, dat, OFF_SAVE_LEN, vm_bg_name(), audio_bgm_name(),
+                summary ? summary : "");
+    return ok;
+}
+
+/* Engine-internal snapshots: 997 / 996 / 995 correspond to the exe writer
+   0x4527f0 called before entering sub-scenes (e.g. miniscenario2/3).
+   They use the same 42,631-byte format as regular saves but no thumbnail
+   and no LOAD-list entry.  Returns 1 on success. */
+static int save_internal_snapshot(int slot, Event *ev) {
+    if (slot != 997 && slot != 996 && slot != 995) return 0;
+    char summary[240] = "";
+    save_summary_text(ev, summary, sizeof(summary));
+    int ok = write_official_slot_file(slot, summary, 0);
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[snapshot] internal save slot=%03d ok=%d script=%s ip=%d\n",
+                slot, ok, vm_cur_script(), 0);
+    return ok;
+}
+
+static int save_slot(int slot, Event *ev, int have, int sel) {
+    char summary[240] = "";
+    save_summary_text(ev, summary, sizeof(summary));
+    int ok = write_official_slot_file(slot, summary, 1);
     if (!ok) { push_toast("Q.save failed"); return 0; }
     save_thumbnail(slot);
     if (getenv("SIM_TRACE"))
-        fprintf(stderr, "[save] slot=%d file=%s official=%u bg=%s bgm=%s have=%d ev=%d sum=%s\n",
-                slot, dat, OFF_SAVE_LEN, vm_bg_name(), audio_bgm_name(), have,
-                ev ? (int)ev->type : -1, summary);
+        fprintf(stderr, "[save] have=%d ev=%d\n", have, ev ? (int)ev->type : -1);
     push_toast("Q.save ok");
     return 1;
 }
@@ -3445,6 +3473,10 @@ int main(int argc, char **argv) {
                         hud_button_hit(e.button.x, e.button.y, &ev, have) == g_hud_press) {
                         const char *sc = (g_hud_press == 0) ? "miniscenario2"
                                                             : "miniscenario3";
+                        /* exe saves the internal snapshot before running the
+                           sub-scene: 996 = UseItem (miniscenario2),
+                           995 = status (miniscenario3); 997 reserved. */
+                        save_internal_snapshot(g_hud_press == 0 ? 996 : 995, &ev);
                         if (vm_call_script(sc)) {
                             if (g_hud_press == 1 && have && ev.type == EV_WAIT) {
                                 g_stat_ret.valid = 1;
