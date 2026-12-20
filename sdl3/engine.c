@@ -287,6 +287,22 @@ static void seen_mark_hsc(const char *name) {
 static int g_rnd_val[2];   /* G50/0x1e random % n (two small slots) */
 static int g_rnd_n;
 
+/* runtime SYSTEM-menu settings (see engine.h vm_set_user_cfg) */
+static int g_uc_espot[4] = {0, 0, 0, 0};
+static int g_uc_finish = 1;
+static int g_uc_ecs_on = 1;
+static int g_uc_ecs_count = 4;
+void vm_set_user_cfg(int espot_i, int espot_f, int espot_p, int espot_e,
+                     int finish_effect, int ecstasy_on, int ecstasy_count) {
+    g_uc_espot[0] = espot_i; g_uc_espot[1] = espot_f;
+    g_uc_espot[2] = espot_p; g_uc_espot[3] = espot_e;
+    g_uc_finish = finish_effect ? 1 : 0;
+    g_uc_ecs_on = ecstasy_on ? 1 : 0;
+    if (ecstasy_count < 1) ecstasy_count = 1;
+    if (ecstasy_count > 5) ecstasy_count = 5;
+    g_uc_ecs_count = ecstasy_count;
+}
+
 /* G40/0x3c / 0x46 / 0x3e EXTRAs gallery (view script):
    page setup [u16 a][u16 b] "nodata,incomplete,page,page_on";
    entries   [type u16][x1][y1][x2][y2] "name[,name...]"; type 1 = nav text
@@ -959,6 +975,11 @@ static void do_sound(Ins *in, Event *ev) {
         }
     }
     (void)ev;
+    /* SYSTEM "射精時の画面効果" OFF: drop the ejaculation SE */
+    if (!g_uc_finish && kind == SND_SE_PLAY && name && strncmp(name, "SEH_E_", 6) == 0) {
+        if (getenv("SIM_TRACE")) fprintf(stderr, "[sound] finish SE suppressed: %s\n", name);
+        return;
+    }
     if (g_snd_cb) g_snd_cb(kind, name, arg);
 }
 
@@ -1899,6 +1920,20 @@ static void parse_gfx(Ins *in) {
         int tag = n > 0 ? tmp[0] : 0;
         char nm[64] = "";
         if (n > 1) snprintf(nm, sizeof(nm), "%s", (char *)tmp + 1);
+        /* SYSTEM 絶頂ナビゲーション: scripts emit Ecs_Navi_005..001 as the
+           countdown; OFF hides the overlay, and the configured start count
+           C (1..5) shifts the displayed number to C-(5-k). */
+        if (tag == 5 && strncmp(nm, "Ecs_Navi_", 9) == 0) {
+            int k = atoi(nm + 9);
+            if (!g_uc_ecs_on) {
+                tag = 0;
+                nm[0] = 0;
+            } else {
+                int disp = g_uc_ecs_count - (5 - k);
+                if (disp >= 1 && disp <= 5) snprintf(nm, sizeof(nm), "Ecs_Navi_%03d", disp);
+                else { tag = 0; nm[0] = 0; }
+            }
+        }
         if (tag == 0 || !nm[0] || strcmp(nm, "-") == 0) {
             g_efx_tag = 0;
             g_efx_name[0] = 0;
@@ -1976,10 +2011,19 @@ static void parse_gfx(Ins *in) {
     } else if (in->op == 0x0190 || in->op == 0x0191) {
         /* full-screen flash: [r,g,b,pad][d0 u16][d1 u16][d2 u16] */
         if (n >= 10) {
+            int d0 = (int)(tmp[4] | (tmp[5] << 8));
+            int d1 = (int)(tmp[6] | (tmp[7] << 8));
+            int d2 = (int)(tmp[8] | (tmp[9] << 8));
+            /* SYSTEM 射精時の画面効果 OFF: 0x0191 is the white ejaculation
+               flash (durations non-zero; zeroed 0x0191 map flashes stay). */
+            if (in->op == 0x0191 && !g_uc_finish && (d0 | d1 | d2)) {
+                if (getenv("SIM_TRACE")) fprintf(stderr, "[gfx] FLASH 0191 suppressed (finish effect off)\n");
+                return;
+            }
             g_flash_rgb[0] = tmp[0]; g_flash_rgb[1] = tmp[1]; g_flash_rgb[2] = tmp[2];
-            g_flash_d[0] = (int)(tmp[4] | (tmp[5] << 8));
-            g_flash_d[1] = (int)(tmp[6] | (tmp[7] << 8));
-            g_flash_d[2] = (int)(tmp[8] | (tmp[9] << 8));
+            g_flash_d[0] = d0;
+            g_flash_d[1] = d1;
+            g_flash_d[2] = d2;
             g_flash_active = 1;
             g_flash_t0 = mono_ms();
             if (getenv("SIM_TRACE"))
@@ -2641,7 +2685,60 @@ int vm_next(Event *ev) {
                 return 1;
             }
             else if (in->op == 0x14) {
-                if (parse_choice(in, ev) > 0) {
+                int ck = parse_choice(in, ev);
+                if (ck > 0) {
+                    /* SYSTEM 射精設定: H-scene ejaculation choices carry
+                       identifier labels (NOW/KEEP, KOUNAI/GANSHA, MUNENI,
+                       SONOMAMA/HAZUSHITE).  When the corresponding spot is
+                       set to auto, jump straight to the preferred option
+                       instead of showing the choice UI. */
+                    int auto_sel = -1;
+                    if (ck >= 2) {
+                        int has_now = 0, has_keep = 0, has_kounai = 0, has_gansha = 0;
+                        int has_muneni = 0, has_sono = 0, has_hazu = 0;
+                        for (int k = 0; k < ck; k++) {
+                            const char *l = g_choice_labels[k];
+                            if (!strcmp(l, "NOW")) has_now = 1;
+                            else if (!strcmp(l, "KEEP")) has_keep = 1;
+                            else if (!strcmp(l, "KOUNAI")) has_kounai = 1;
+                            else if (!strcmp(l, "GANSHA")) has_gansha = 1;
+                            else if (!strcmp(l, "MUNENI")) has_muneni = 1;
+                            else if (!strcmp(l, "SONOMAMA")) has_sono = 1;
+                            else if (!strcmp(l, "HAZUSHITE")) has_hazu = 1;
+                        }
+                        const char *want = NULL;
+                        if (has_now || has_keep) {
+                            int v = g_uc_espot[0];
+                            want = (v == 1) ? "NOW" : (v == 2) ? "KEEP" : NULL;
+                        } else if (has_muneni) {
+                            int v = g_uc_espot[2];
+                            want = (v == 1) ? "MUNENI" : (v == 2) ? "GANSHA" : NULL;
+                        } else if (has_kounai) {
+                            int v = g_uc_espot[1];
+                            want = (v == 1) ? "KOUNAI" : (v == 2) ? "GANSHA" : NULL;
+                        } else if (has_sono || has_hazu) {
+                            int v = g_uc_espot[3];
+                            want = (v == 1) ? "SONOMAMA" : (v == 2) ? "HAZUSHITE" : NULL;
+                        }
+                        (void)has_gansha;
+                        if (want)
+                            for (int k = 0; k < ck; k++)
+                                if (!strcmp(g_choice_labels[k], want)) { auto_sel = k; break; }
+                    }
+                    if (auto_sel >= 0) {
+                        int pos = find_label(g_cur, g_choice_labels[auto_sel]);
+                        if (pos >= 0) {
+                            if (getenv("SIM_TRACE"))
+                                fprintf(stderr, "[choice] auto-select %s (espot=%d,%d,%d,%d)\n",
+                                        g_choice_labels[auto_sel], g_uc_espot[0],
+                                        g_uc_espot[1], g_uc_espot[2], g_uc_espot[3]);
+                            g_ip = pos;
+                            g_text_carry = 0;
+                            g_carry_speaker[0] = 0;
+                            g_carry_text[0] = 0;
+                            continue;
+                        }
+                    }
                     ev->type = EV_CHOICE;
                     if (g_text_carry) {
                         /* prompt text stays visible below the options */

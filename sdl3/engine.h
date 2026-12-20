@@ -161,4 +161,9 @@ int  vm_char_count(void);
 void vm_char_get(int i, char *name, size_t nsz, float *x, float *sx, float *sy);
 int  vm_win_style(void);
 void vm_set_win_style(int s);
+/* runtime SYSTEM-menu settings that affect VM behaviour: ejaculation-spot
+   auto choices (espot I/F/P/E: 0 = show choices, 1 = first, 2 = second),
+   finish flash/SE toggle, ecstasy-navigation on/off + start count 1..5. */
+void vm_set_user_cfg(int espot_i, int espot_f, int espot_p, int espot_e,
+                     int finish_effect, int ecstasy_on, int ecstasy_count);
 #endif

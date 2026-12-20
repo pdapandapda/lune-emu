@@ -760,9 +760,16 @@ static void draw_dialogue_ui(int emit_voice, const char *voice) {
     (void)emit_voice; (void)voice;
 }
 
+/* typewriter/voice-wait state (helpers defined after the settings block) */
+static Uint64 g_txt_t0;
+static int g_txt_force_full, g_txt_done;
+static int text_interval_ms(void);
+static int utf8_chars(const char *s);
+static int utf8_prefix(const char *s, int chars, char *out, size_t osz);
+
 /* message text/name inside the dialogue window (shared by EV_TEXT and a
    CHOICE that directly follows text: prompt + options shown together) */
-static void draw_dialogue_text(const Event *ev) {
+static void draw_dialogue_text(const Event *ev, Uint64 now) {
     int mwx = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_X", 0);
     int mwy = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_Y", 463);
     int mww = cfg_int("MESSAGEWINDOW", "MW_DRAW_WIDTH", 1280);
@@ -777,13 +784,34 @@ static void draw_dialogue_text(const Event *ev) {
     SDL_Color tcol = { tr, tg, tb, 255 };
     int maxw = mww - 2 * cfg_int("MESSAGEWINDOW", "TEXT_DRAW_POS_X", 220);
     int lh = TTF_GetFontHeight(g_font) - 2;
+    /* SYSTEM テキスト速度: reveal one character per interval; a click while
+       typing completes the line first (handled by the input branch). */
+    char shown_txt[4200];
+    if (ev->type == EV_TEXT) {
+        int total = utf8_chars(ev->text);
+        int shown;
+        if (g_txt_force_full || total <= 0) {
+            shown = total;
+        } else {
+            Uint64 el = now > g_txt_t0 ? now - g_txt_t0 : 0;
+            int iv = text_interval_ms();
+            if (iv < 1) iv = 1;
+            shown = 1 + (int)(el / (Uint64)iv);
+            if (shown > total) shown = total;
+        }
+        g_txt_done = (shown >= total) ? 1 : 0;
+        if (shown >= total) snprintf(shown_txt, sizeof(shown_txt), "%s", ev->text);
+        else utf8_prefix(ev->text, shown, shown_txt, sizeof(shown_txt));
+    } else {
+        snprintf(shown_txt, sizeof(shown_txt), "%s", ev->text);
+    }
     if (ev->speaker[0]) draw_text_shadow(ev->speaker, (float)npx, (float)npy, tcol);
     if (ev->speaker[0]) {
-        char qt[4200];
-        snprintf(qt, sizeof(qt), "\xe3\x80\x8c%s\xe3\x80\x8d", ev->text);
+        char qt[8400];
+        snprintf(qt, sizeof(qt), "\xe3\x80\x8c%s\xe3\x80\x8d", shown_txt);
         draw_wrapped(qt, (float)txtx, (float)txty, (float)maxw, (float)lh, tcol);
     } else {
-        draw_wrapped(ev->text, (float)txtx, (float)txty, (float)maxw, (float)lh, tcol);
+        draw_wrapped(shown_txt, (float)txtx, (float)txty, (float)maxw, (float)lh, tcol);
     }
 }
 
@@ -1478,8 +1506,9 @@ static void settings_save(void) {
             g_set_snd_on[0], g_set_snd_on[1], g_set_snd_on[2], g_set_snd_on[3],
             g_set_hse_on[0], g_set_hse_on[1], g_set_hse_on[2], g_set_hse_on[3],
             g_set_hse03_on[0], g_set_hse03_on[1], g_set_hse03_on[2], g_set_hse03_on[3]);
-    fprintf(f, "ESPOT=%d,%d,%d,%d\nCHARA_VOLUME=%d,%d,%d,%d,%d,%d,%d,%d\nFONT=%d\n",
+    fprintf(f, "ESPOT=%d,%d,%d,%d\nECSTASY=%d,%d\nCHARA_VOLUME=%d,%d,%d,%d,%d,%d,%d,%d\nFONT=%d\n",
             g_set_espot[0], g_set_espot[1], g_set_espot[2], g_set_espot[3],
+            g_set_ecstasy[0], g_set_ecstasy[1],
             g_set_chara_vol[0], g_set_chara_vol[1], g_set_chara_vol[2], g_set_chara_vol[3],
             g_set_chara_vol[4], g_set_chara_vol[5], g_set_chara_vol[6], g_set_chara_vol[7], g_set_font_idx);
     fclose(f);
@@ -1534,11 +1563,69 @@ static void settings_load(void) {
         else if (!strcmp(line, "SND_HSE03")) g_set_snd_hse03 = atoi(v) ? 1 : 0;
         else if (!strcmp(line, "FINISH_EFFECT")) g_set_finish_effect = atoi(v) ? 1 : 0;
         else if (!strcmp(line, "ESPOT")) parse_int_list(v, g_set_espot, 4, 0);
+        else if (!strcmp(line, "ECSTASY")) parse_int_list(v, g_set_ecstasy, 2, 1);
         else if (!strcmp(line, "CHARA_VOLUME")) parse_int_list(v, g_set_chara_vol, 8, 70);
         else if (!strcmp(line, "FONT")) g_set_font_idx = atoi(v);
     }
     fclose(f);
     settings_recalc_auto();
+}
+
+/* push SYSTEM-menu settings that steer VM behaviour into the engine */
+static void sync_user_cfg(void) {
+    vm_set_user_cfg(g_set_espot[0], g_set_espot[1], g_set_espot[2], g_set_espot[3],
+                    g_set_finish_effect, g_set_ecstasy[0], g_set_ecstasy[1]);
+}
+
+/* 全裸モード: standing sprites C01a..C07a use the clothes index in field 2
+   of "fm_C0Xa_NN_..." (00 = fully nude, verified on all 7 heroines' Bgrd
+   sets); swap it to 00 when the SYSTEM option is ON. */
+static const char *chara_clothes_name(const char *nm, char *buf, size_t n) {
+    if (!g_set_clothes || !nm) return nm;
+    size_t l = strlen(nm);
+    if (l > 10 && strncmp(nm, "fm_C0", 5) == 0 && nm[5] >= '1' && nm[5] <= '7' &&
+        nm[6] == 'a' && nm[7] == '_' &&
+        nm[8] >= '0' && nm[8] <= '9' && nm[9] >= '0' && nm[9] <= '9') {
+        snprintf(buf, n, "fm_C0%c%c_00%s", nm[5], nm[6], nm + 10);
+        return buf;
+    }
+    return nm;
+}
+
+/* ---- dialogue typewriter + voice wait (SYSTEM テキスト速度 / オート) ---- */
+static void text_begin(Uint64 now) {
+    g_txt_t0 = now;
+    g_txt_force_full = 0;
+    g_txt_done = 0;
+}
+static int text_interval_ms(void) {
+    int sp = g_set_textspeed;
+    if (sp < 1) sp = 1;
+    if (sp > 10) sp = 10;
+    return 102 - sp * 9; /* 1 = slow (93ms/char) .. 10 = fast (12ms/char) */
+}
+static int utf8_chars(const char *s) {
+    int n = 0;
+    if (!s) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+        if ((*p & 0xC0) != 0x80) n++;
+    return n;
+}
+static int utf8_prefix(const char *s, int chars, char *out, size_t osz) {
+    size_t k = 0;
+    int c = 0;
+    if (!s) { if (osz) out[0] = 0; return 0; }
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p && c < chars) {
+        int len = (*p < 0x80) ? 1 : ((*p & 0xE0) == 0xC0) ? 2 :
+                  ((*p & 0xF0) == 0xE0) ? 3 : 4;
+        for (int i = 0; i < len && p[i]; i++)
+            if (k + 1 < osz) out[k++] = (char)p[i];
+        p += len;
+        c++;
+    }
+    if (osz) out[k] = 0;
+    return (int)k;
 }
 
 static void load_system_cfg(void) {
@@ -1783,6 +1870,7 @@ static void system_activate(const SysHit *h) {
         g_set_ecstasy[0] = col ? 1 : 0;
     }
     settings_save();
+    sync_user_cfg();
     if (getenv("SIM_TRACE")) fprintf(stderr, "[system] click %s row=%d col=%d idx=%d\n", p, row, col, h->idx);
     (void)setting_group_active;
 }
@@ -3125,7 +3213,7 @@ static void ui_action(const char *action, Event *ev, int *have, int *sel,
         *auto_mode = !*auto_mode;
         if (*auto_mode) *skip_mode = 0;
         *ev_time = now;
-    } else if (strcasecmp(action, "SYSTEM") == 0) {
+    } else if (strcasecmp(action, "SYSTEM") == 0 || strcasecmp(action, "SYSTEM2") == 0) {
         g_sys_open = !g_sys_open;
     } else if (strcasecmp(action, "VOICE") == 0) {
         if (*have && ev->type == EV_TEXT && ev->voice[0])
@@ -3831,7 +3919,10 @@ static void asset_size_cb(const char *name, int *w, int *h) {
     if (!name || !name[0] || !g_ren) return;
     if (strncmp(name, "fm_", 3) == 0) {
         char layers[4][64];
-        int nl = ui_chara_layers(name, layers);
+        char cb[96];
+        const char *dn = chara_clothes_name(name, cb, sizeof(cb));
+        int nl = ui_chara_layers(dn, layers);
+        if (nl <= 0 && dn != name) nl = ui_chara_layers(name, layers);
         if (nl > 0) {
             UiTex *t = ui_tex_get(g_ren, layers[0], 0);
             if (t && t->tex) {
@@ -3880,6 +3971,7 @@ int main(int argc, char **argv) {
     load_mapmenu_cfg();
     if (!load_fonts()) { fprintf(stderr, "no CJK font\n"); return 1; }
     if (!vm_init(pac)) { fprintf(stderr, "vm_init failed\n"); return 1; }
+    sync_user_cfg();
     { const char *sw = getenv("SIM_WIN_STYLE"); if (sw && *sw) vm_set_win_style(atoi(sw)); }
     vm_set_info_cb(push_toast);
     vm_set_capture_cb(on_vm_capture);
@@ -4119,7 +4211,10 @@ int main(int argc, char **argv) {
                 else if (k == SDLK_UP && have && ev.type == EV_CHOICE && sel > 0) sel--;
                 else if (k == SDLK_DOWN && have && ev.type == EV_CHOICE && sel + 1 < ev.nopts) sel++;
                 else if (k == SDLK_SPACE || k == SDLK_RETURN || k == SDLK_KP_ENTER) {
-                    if (have && ev.type == EV_TEXT) want_advance = 1;
+                    if (have && ev.type == EV_TEXT) {
+                        if (!g_txt_done) g_txt_force_full = 1;
+                        else want_advance = 1;
+                    }
                     else if (have && ev.type == EV_CHOICE) want_choice = sel;
                     else if (have && ev.type == EV_MENU) want_menu = sel;
                 }
@@ -4254,7 +4349,11 @@ int main(int argc, char **argv) {
                 }
                 if (ui_handled) {
                     /* handled by configured TWB button */
-                } else if (have && ev.type == EV_TEXT) { skip_mode = 0; want_advance = 1; }
+                } else if (have && ev.type == EV_TEXT) {
+                    skip_mode = 0;
+                    if (!g_txt_done) g_txt_force_full = 1;
+                    else want_advance = 1;
+                }
                 else if (have && ev.type == EV_CHOICE) {
                     for (int i = 0; i < g_n_choice_rects; i++) {
                         SDL_FRect r = g_choice_rects[i];
@@ -4434,18 +4533,36 @@ int main(int argc, char **argv) {
             }
         }
         int do_adv = 0;
+        int adv_voice_cut = 0;
         if (have && ev.type == EV_TEXT) {
-            if (want_advance) { skip_mode = 0; do_adv = 1; }
-            else if (skip_mode && now - ev_time >= 1) do_adv = 1;
-            else if (auto_mode && now - ev_time > g_auto_delay) do_adv = 1;
+            if (want_advance) { skip_mode = 0; do_adv = 1; adv_voice_cut = 1; }
+            else if (skip_mode) {
+                g_txt_force_full = 1;
+                if (now - ev_time >= 1) { do_adv = 1; adv_voice_cut = 1; }
+            }
+            else if (auto_mode && g_txt_done && now - ev_time > g_auto_delay) {
+                /* SYSTEM オート中のボイス再生: ウェイト waits for the voice
+                   to finish; スキップ advances without waiting and cuts it. */
+                if (ev.voice[0] && g_set_auto_voice_cut && audio_voice_active()) {
+                    /* waiting */
+                } else {
+                    do_adv = 1;
+                    if (ev.voice[0] && !g_set_auto_voice_cut) adv_voice_cut = 1;
+                }
+            }
         }
         want_advance = 0;
-        if (do_adv) have = 0;
+        if (do_adv) {
+            /* SYSTEM クリックで音声を止める: advancing cuts the voice */
+            if (adv_voice_cut && g_set_voice_cut) audio_on_sound(SND_VOICE_STOP, NULL, 0);
+            have = 0;
+        }
         if (!have) {
             want_choice = -1;
             if (vm_next(&ev)) {
                 have = 1;
                 ev_time = now;                sel = 0;
+                if (ev.type == EV_TEXT) text_begin(now);
                 if (ev.type == EV_TEXT)
                     dbg_logf("ev ", "EV_TEXT script=%s spk=%s voice=%s text=%s", vm_cur_script(),
                              ev.speaker, ev.voice, ev.text);
@@ -4588,7 +4705,10 @@ int main(int argc, char **argv) {
                     if (si > 2) si = 2;
                     float slot_x = midx + slot_rel[si];
                     char layers[4][64];
-                    int nl = ui_chara_layers(nm, layers);
+                    char cb[96];
+                    const char *cnm = chara_clothes_name(nm, cb, sizeof(cb));
+                    int nl = ui_chara_layers(cnm, layers);
+                    if (nl <= 0 && cnm != nm) nl = ui_chara_layers(nm, layers);
                     if (nl > 0) {
                         float cw = 601.0f, chh = 2048.0f;
                         UiTex *first = ui_tex_get(g_ren, layers[0], 0);
@@ -4630,7 +4750,10 @@ int main(int argc, char **argv) {
                            + (float)cfg_int("MESSAGEWINDOW", "MW_DRAW_WIDTH", 1280) / 2.0f;
                 if (strncmp(anm, "fm_", 3) == 0) {
                     char layers[4][64];
-                    int nl = ui_chara_layers(anm, layers);
+                    char cb[96];
+                    const char *cnm = chara_clothes_name(anm, cb, sizeof(cb));
+                    int nl = ui_chara_layers(cnm, layers);
+                    if (nl <= 0 && cnm != anm) nl = ui_chara_layers(anm, layers);
                     if (nl > 0) {
                         float cw = 601.0f, chh = 2048.0f;
                         UiTex *first = ui_tex_get(g_ren, layers[0], 0);
@@ -4675,13 +4798,13 @@ int main(int argc, char **argv) {
         if (have && ev.type == EV_TEXT && !g_text_hidden && !g_log_open && !g_sl_open) {
             if (ev.speaker[0]) draw_dialogue_ui(0, ev.voice);
             else { draw_click_wait_anim(); draw_bottom_toolbar(); }
-            draw_dialogue_text(&ev);
+            draw_dialogue_text(&ev, now);
         }
         else if (have && ev.type == EV_CHOICE) {
             if (ev.text[0] && !g_text_hidden && !g_log_open && !g_sl_open) {
                 if (ev.speaker[0]) draw_dialogue_ui(0, ev.voice);
                 else { draw_click_wait_anim(); draw_bottom_toolbar(); }
-                draw_dialogue_text(&ev);
+                draw_dialogue_text(&ev, now);
             }
             draw_choices(&ev, sel);
             if (!g_text_hidden && !g_log_open && !g_sl_open && !g_sys_open)

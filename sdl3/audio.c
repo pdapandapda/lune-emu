@@ -457,6 +457,8 @@ static void se_play(const char *name, int is_voice, int generic) {
     }
 }
 
+int audio_voice_active(void) { return g_voice.active ? 1 : 0; }
+
 const char *audio_bgm_name(void) {
     return g_bgm_on ? g_bgm_name : "";
 }
