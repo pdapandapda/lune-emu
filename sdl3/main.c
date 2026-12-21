@@ -2578,6 +2578,65 @@ static int sysdata_display_authoritative(void) {
     return lm < 0 || (sm >= 0 && sm > lm);
 }
 
+/* Player name state inside the system save (official layout):
+     +0x1f70be  10 x 16-byte active names ($alpha..$epsilon)
+     +0x1f715e  10 x 16-byte default names (PLAYER_NAME01..10)
+     +0x1f71fe  10 x u32 flags (active != default) */
+#define SYS_PNAME_OFF_ACTIVE  0x1f70beu
+#define SYS_PNAME_OFF_DEFAULT 0x1f715eu
+#define SYS_PNAME_OFF_FLAGS   0x1f71feu
+#define SYS_PNAME_MAX 10
+
+static void sysdata_apply_player_names(void) {
+    if (!g_sysdata_raw || g_sysdata_len < SYS_PNAME_OFF_FLAGS + 40) return;
+    for (int i = 0; i < SYS_PNAME_MAX; i++) {
+        const unsigned char *b = g_sysdata_raw + SYS_PNAME_OFF_DEFAULT + (size_t)i * 16;
+        if (b[0]) {
+            int n = 0; while (n < 16 && b[n]) n++;
+            char utf[64] = "";
+            vm_cp932_to_utf8(b, n, utf, sizeof(utf));
+            if (utf[0]) vm_player_default_name_set(i, utf);
+        }
+    }
+    for (int i = 0; i < SYS_PNAME_MAX; i++) {
+        const unsigned char *b = g_sysdata_raw + SYS_PNAME_OFF_ACTIVE + (size_t)i * 16;
+        if (b[0]) {
+            int n = 0; while (n < 16 && b[n]) n++;
+            char utf[64] = "";
+            vm_cp932_to_utf8(b, n, utf, sizeof(utf));
+            if (utf[0]) vm_player_name_set(i, utf);
+        } else {
+            vm_player_name_set(i, vm_player_default_name(i));
+        }
+    }
+}
+
+static void sysdata_put_name16(unsigned char *dst, const char *utf8) {
+    char cp[64];
+    memset(dst, 0, 16);
+    if (!utf8 || !*utf8) return;
+    vm_utf8_to_cp932(utf8, cp, sizeof(cp));
+    size_t n = strlen(cp);
+    if (n > 15) n = 15;
+    memcpy(dst, cp, n);
+}
+
+static void sysdata_sync_player_names(void) {
+    if (!g_sysdata_raw || g_sysdata_len < SYS_PNAME_OFF_FLAGS + 40) return;
+    for (int i = 0; i < SYS_PNAME_MAX; i++) {
+        const char *def = vm_player_default_name(i);
+        const char *act = vm_player_name(i);
+        sysdata_put_name16(g_sysdata_raw + SYS_PNAME_OFF_DEFAULT + (size_t)i * 16, def);
+        sysdata_put_name16(g_sysdata_raw + SYS_PNAME_OFF_ACTIVE + (size_t)i * 16, act);
+        unsigned char *f = g_sysdata_raw + SYS_PNAME_OFF_FLAGS + (size_t)i * 4;
+        unsigned int flag = strcmp(act, def) != 0 ? 1u : 0u;
+        f[0] = (unsigned char)(flag & 0xff);
+        f[1] = (unsigned char)((flag >> 8) & 0xff);
+        f[2] = (unsigned char)((flag >> 16) & 0xff);
+        f[3] = (unsigned char)((flag >> 24) & 0xff);
+    }
+}
+
 static void sysdata_load(void) {
     char path[720];
     slot_paths(0, path, sizeof(path), NULL, 0);
@@ -2600,6 +2659,7 @@ static void sysdata_load(void) {
         for (int i = 0; i < 256; i++) vm_var_set(5, i, g_sysdata_raw[0x100 + i]);
         vm_seen_load_system(g_sysdata_raw + 0x200, g_sysdata_raw + 0x9d0);
         vm_readtext_load_system(g_sysdata_raw + 0x1d58);
+        sysdata_apply_player_names();
         if (getenv("SIM_TRACE"))
             fprintf(stderr, "[sysdata] loaded savedata.000 ($sta/$sys/$hsc/$cgv banks)\n");
     } else {
@@ -2619,6 +2679,7 @@ static void sysdata_save(void) {
             g_sysdata_raw[g_sysdata_defs[i].off] = g_sysdata_defs[i].val;
     }
     sysdata_sync_display();
+    sysdata_sync_player_names();
     unsigned char *buf = g_sysdata_raw;
     for (int i = 0; i < 256; i++) buf[i] = (unsigned char)vm_var_get(4, i);
     for (int i = 0; i < 256; i++) buf[0x100 + i] = (unsigned char)vm_var_get(5, i);
@@ -3884,7 +3945,7 @@ static int ext_twb_allowed(const Event *ev, int have) {
     if (g_sl_open || g_sys_open || g_log_open || g_text_hidden) return 0;
     if (title_menu_state(ev, have)) return 0;
     if (extra_ui_active()) return 0;
-    if (ev->type == EV_END || ev->type == EV_STATUS) return 0;
+    if (ev->type == EV_END || ev->type == EV_STATUS || ev->type == EV_NAME) return 0;
     return 1;
 }
 
@@ -4104,9 +4165,9 @@ typedef struct {
     float a, b;
     uint64_t at;
     int done;
-    char key[24];
+    char key[64];
 } InjEvent;
-enum { INJ_NONE = 0, INJ_MOVE, INJ_CLICK, INJ_RCLICK, INJ_MDOWN, INJ_MUP, INJ_KEY, INJ_WHEEL, INJ_QUIT };
+enum { INJ_NONE = 0, INJ_MOVE, INJ_CLICK, INJ_RCLICK, INJ_MDOWN, INJ_MUP, INJ_KEY, INJ_WHEEL, INJ_QUIT, INJ_TEXT };
 static InjEvent g_inj[512];
 static int g_inj_n;
 /* Test automation: SIM_CHOICES="a,b,c,..." picks the given option index at
@@ -4146,6 +4207,9 @@ static void parse_inject(const char *spec) {
         if (!strncmp(tok, "key:", 4)) {
             ie->kind = INJ_KEY;
             snprintf(ie->key, sizeof(ie->key), "%s", tok + 4);
+        } else if (!strncmp(tok, "text:", 5)) {
+            ie->kind = INJ_TEXT;
+            snprintf(ie->key, sizeof(ie->key), "%s", tok + 5);
         } else if (!strncmp(tok, "move:", 5)) {
             ie->kind = INJ_MOVE;
             if (sscanf(tok + 5, "%f,%f", &ie->a, &ie->b) != 2) continue;
@@ -4266,6 +4330,14 @@ static void inject_pump(Uint64 now) {
                 inj_push_key(k, 1);
                 inj_push_key(k, 0);
             }
+            break;
+        }
+        case INJ_TEXT: {
+            SDL_Event te;
+            SDL_zero(te);
+            te.type = SDL_EVENT_TEXT_INPUT;
+            te.text.text = ie->key;
+            SDL_PushEvent(&te);
             break;
         }
         case INJ_WHEEL:
@@ -4654,6 +4726,303 @@ static void asset_size_cb(const char *name, int *w, int *h) {
 
 #include "charaview.inc"
 
+
+/* ---- G00/0014 name input modal (official "名前の入力" dialog) ----
+   Dialog templates 103/104/133/134/132 selected by payload mode 0..4:
+     mode 0: 1 field (巨乳: single protagonist name)
+     mode 1: 氏 / 名 (冥刻)
+     mode 2: 氏 / 名 / 渾名
+     mode 3: 氏 / 名 / 渾名１ / 渾名２
+     mode 4: 氏 / 名 / three heroine nicknames (5 fields)
+   Buttons: 決定 (validate 1..5 full-width chars each, persist to
+   savedata.000) and デフォルト (restore PLAYER_NAME01..05 defaults). */
+typedef struct {
+    int open, mode, nfields, focus, error;
+    char fields[5][64];
+    char labels[5][64];
+    SDL_FRect box, field[5], btn_ok, btn_def;
+    float prompt_y, error_y;
+} NameUi;
+static NameUi g_name_ui;
+
+static void name_ui_layout(void) {
+    int mode = g_name_ui.mode;
+    int n = mode + 1;
+    int W = (mode <= 1) ? 560 : 480;
+    int prompt_lines = (mode <= 1) ? 1 : 2;
+    int prompt_h = prompt_lines * 30 + 10;
+    int fields_h;
+    if (mode == 0) fields_h = 38;
+    else if (mode == 1) fields_h = 28 + 38;
+    else fields_h = n * 70 - 10;
+    int btn_h = (mode <= 1) ? 40 : 90;
+    int H = 34 + 18 + prompt_h + fields_h + 8 + 50 + btn_h + 18;
+    int x = (WIN_W - W) / 2, y = (WIN_H - H) / 2;
+    g_name_ui.box = (SDL_FRect){ (float)x, (float)y, (float)W, (float)H };
+    int iy = y + 34 + 18;
+    g_name_ui.prompt_y = (float)iy;
+    iy += prompt_h;
+    int inner_x = x + 22, inner_w = W - 44;
+    if (mode == 0) {
+        g_name_ui.field[0] = (SDL_FRect){ (float)inner_x, (float)iy, (float)inner_w, 38.0f };
+        iy += 38;
+    } else if (mode == 1) {
+        int gap = 18, fw = (inner_w - gap) / 2;
+        g_name_ui.field[0] = (SDL_FRect){ (float)inner_x, (float)(iy + 28), (float)fw, 38.0f };
+        g_name_ui.field[1] = (SDL_FRect){ (float)(inner_x + fw + gap), (float)(iy + 28), (float)fw, 38.0f };
+        iy += 28 + 38;
+    } else {
+        for (int i = 0; i < n; i++) {
+            g_name_ui.field[i] = (SDL_FRect){ (float)inner_x, (float)(iy + 24), (float)inner_w, 36.0f };
+            iy += 70;
+        }
+        iy -= 10;
+    }
+    iy += 8;
+    g_name_ui.error_y = (float)iy;
+    iy += 50;
+    if (mode <= 1) {
+        int gap = 14, bw = (inner_w - gap) / 2;
+        g_name_ui.btn_ok = (SDL_FRect){ (float)inner_x, (float)iy, (float)bw, 40.0f };
+        g_name_ui.btn_def = (SDL_FRect){ (float)(inner_x + bw + gap), (float)iy, (float)bw, 40.0f };
+    } else {
+        g_name_ui.btn_def = (SDL_FRect){ (float)inner_x, (float)iy, (float)inner_w, 40.0f };
+        g_name_ui.btn_ok = (SDL_FRect){ (float)inner_x, (float)(iy + 50), (float)inner_w, 40.0f };
+    }
+}
+
+static void name_ui_open(int mode) {
+    if (mode < 0) mode = 0;
+    if (mode > 4) mode = 0;
+    g_name_ui.mode = mode;
+    g_name_ui.nfields = mode + 1;
+    g_name_ui.open = 1;
+    g_name_ui.focus = 0;
+    g_name_ui.error = 0;
+    for (int i = 0; i < 5; i++) g_name_ui.labels[i][0] = 0;
+    if (mode == 1) {
+        snprintf(g_name_ui.labels[0], 64, "氏");
+        snprintf(g_name_ui.labels[1], 64, "名");
+    } else if (mode == 2) {
+        snprintf(g_name_ui.labels[0], 64, "氏");
+        snprintf(g_name_ui.labels[1], 64, "名");
+        snprintf(g_name_ui.labels[2], 64, "渾名");
+    } else if (mode == 3) {
+        snprintf(g_name_ui.labels[0], 64, "氏");
+        snprintf(g_name_ui.labels[1], 64, "名");
+        snprintf(g_name_ui.labels[2], 64, "渾名１");
+        snprintf(g_name_ui.labels[3], 64, "渾名２");
+    } else if (mode == 4) {
+        snprintf(g_name_ui.labels[0], 64, "氏");
+        snprintf(g_name_ui.labels[1], 64, "名");
+        snprintf(g_name_ui.labels[2], 64, "朝霞からの呼び名");
+        snprintf(g_name_ui.labels[3], 64, "月乃からの呼び名");
+        snprintf(g_name_ui.labels[4], 64, "夕希からの呼び名");
+    }
+    for (int i = 0; i < g_name_ui.nfields; i++)
+        snprintf(g_name_ui.fields[i], sizeof(g_name_ui.fields[i]), "%s", vm_player_name(i));
+    name_ui_layout();
+    SDL_StartTextInput(g_win);
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[nameui] open mode=%d fields=%d\n", mode, g_name_ui.nfields);
+}
+
+static void name_ui_close(void) {
+    if (g_name_ui.open) SDL_StopTextInput(g_win);
+    g_name_ui.open = 0;
+}
+
+static void name_ui_set_defaults(void) {
+    for (int i = 0; i < g_name_ui.nfields; i++)
+        snprintf(g_name_ui.fields[i], sizeof(g_name_ui.fields[i]), "%s", vm_player_default_name(i));
+    g_name_ui.error = 0;
+}
+
+static void name_ui_confirm(int *have) {
+    for (int i = 0; i < g_name_ui.nfields; i++) {
+        if (!vm_player_name_valid(g_name_ui.fields[i])) {
+            g_name_ui.error = 1;
+            if (getenv("SIM_TRACE"))
+                fprintf(stderr, "[nameui] invalid field %d: %s\n", i, g_name_ui.fields[i]);
+            return;
+        }
+    }
+    for (int i = 0; i < g_name_ui.nfields; i++)
+        vm_player_name_set(i, g_name_ui.fields[i]);
+    name_ui_close();
+    if (have) *have = 0;
+    sysdata_save();
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[nameui] confirmed\n");
+}
+
+static void name_ui_append(const char *t) {
+    if (!t || !*t || !g_name_ui.open) return;
+    char *dst = g_name_ui.fields[g_name_ui.focus];
+    size_t l = strlen(dst);
+    for (const unsigned char *p = (const unsigned char *)t; *p && l + 2 < sizeof(g_name_ui.fields[0]); p++) {
+        if (*p < 0x20 || *p == 0x7f) continue;
+        dst[l++] = (char)*p;
+    }
+    dst[l] = 0;
+    g_name_ui.error = 0;
+}
+
+static void name_ui_backspace(void) {
+    char *s = g_name_ui.fields[g_name_ui.focus];
+    size_t l = strlen(s);
+    if (!l) return;
+    l--;
+    while (l > 0 && ((unsigned char)s[l] & 0xC0) == 0x80) l--;
+    s[l] = 0;
+    g_name_ui.error = 0;
+}
+
+static void name_ui_event(const SDL_Event *e, int *have) {
+    if (!g_name_ui.open) return;
+    if (e->type == SDL_EVENT_TEXT_INPUT) {
+        name_ui_append(e->text.text);
+        return;
+    }
+    if (e->type == SDL_EVENT_KEY_DOWN) {
+        SDL_Keycode k = e->key.key;
+        if ((e->key.mod & SDL_KMOD_CTRL) && k == SDLK_V) {
+            char *cb = SDL_GetClipboardText();
+            if (cb) { name_ui_append(cb); SDL_free(cb); }
+            return;
+        }
+        if (k == SDLK_BACKSPACE) { name_ui_backspace(); return; }
+        if (k == SDLK_RETURN || k == SDLK_KP_ENTER) { name_ui_confirm(have); return; }
+        if (k == SDLK_TAB || k == SDLK_DOWN || k == SDLK_UP) {
+            int dir = (k == SDLK_UP || (k == SDLK_TAB && (e->key.mod & SDL_KMOD_SHIFT))) ? -1 : 1;
+            g_name_ui.focus = (g_name_ui.focus + dir + g_name_ui.nfields) % g_name_ui.nfields;
+            g_name_ui.error = 0;
+        }
+        return;
+    }
+    if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+        if (e->button.button != SDL_BUTTON_LEFT) return;
+        float mx = e->button.x, my = e->button.y;
+        for (int i = 0; i < g_name_ui.nfields; i++) {
+            SDL_FRect r = g_name_ui.field[i];
+            if (in_rect(mx, my, (int)r.x, (int)r.y, (int)r.w, (int)r.h)) {
+                g_name_ui.focus = i;
+                g_name_ui.error = 0;
+                return;
+            }
+        }
+        SDL_FRect d = g_name_ui.btn_def, o = g_name_ui.btn_ok;
+        if (in_rect(mx, my, (int)d.x, (int)d.y, (int)d.w, (int)d.h)) {
+            name_ui_set_defaults();
+            return;
+        }
+        if (in_rect(mx, my, (int)o.x, (int)o.y, (int)o.w, (int)o.h)) {
+            name_ui_confirm(have);
+            return;
+        }
+    }
+}
+
+static void name_ui_apply_sim(const char *spec, int mode, int *have) {
+    if (mode < 0 || mode > 4) mode = 0;
+    int n = mode + 1;
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%s", spec ? spec : "");
+    char *sv = NULL, *tok = strtok_r(buf, ",", &sv);
+    char vals[5][64];
+    for (int i = 0; i < n; i++) {
+        const char *def = vm_player_default_name(i);
+        const char *v = (tok && *tok) ? tok : def;
+        if (!vm_player_name_valid(v)) v = def;
+        snprintf(vals[i], sizeof(vals[i]), "%s", v ? v : "");
+        tok = strtok_r(NULL, ",", &sv);
+    }
+    for (int i = 0; i < n; i++) vm_player_name_set(i, vals[i]);
+    if (have) *have = 0;
+    sysdata_save();
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[nameui] SIM_NAME mode=%d applied\n", mode);
+}
+
+static void name_ui_draw_button(SDL_FRect r, const char *label, int is_default) {
+    int hov = in_rect(g_mouse_x, g_mouse_y, (int)r.x, (int)r.y, (int)r.w, (int)r.h);
+    int press = hov && g_mouse_down;
+    Uint8 base = press ? 200 : (hov ? 232 : 225);
+    fill_rect(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 90, 90, 90, 255);
+    fill_rect(r.x, r.y, r.w, r.h, base, base, base, 255);
+    if (is_default) {
+        fill_rect(r.x + 1, r.y + 1, r.w - 2, 1, 0, 120, 215, 255);
+        fill_rect(r.x + 1, r.y + r.h - 2, r.w - 2, 1, 0, 120, 215, 255);
+        fill_rect(r.x + 1, r.y + 1, 1, r.h - 2, 0, 120, 215, 255);
+        fill_rect(r.x + r.w - 2, r.y + 1, 1, r.h - 2, 0, 120, 215, 255);
+    }
+    int tw = 0, th = 0;
+    TTF_GetStringSize(g_font_choice, label, 0, &tw, &th);
+    draw_text_cached(g_font_choice, label, r.x + (r.w - (float)tw) * 0.5f,
+                     r.y + (r.h - (float)th) * 0.5f, (SDL_Color){20, 20, 20, 255});
+}
+
+static void draw_name_dialog(void) {
+    if (!g_name_ui.open) return;
+    name_ui_layout();
+    int mode = g_name_ui.mode;
+    float bx = g_name_ui.box.x, by = g_name_ui.box.y, bw = g_name_ui.box.w, bh = g_name_ui.box.h;
+    fill_rect(bx + 5, by + 5, bw, bh, 0, 0, 0, 110);
+    fill_rect(bx - 1, by - 1, bw + 2, bh + 2, 45, 45, 45, 255);
+    fill_rect(bx, by, bw, bh, 240, 240, 240, 255);
+    fill_rect(bx, by, bw, 34, 10, 36, 106, 255);
+    {
+        int tw = 0, th = 0;
+        TTF_GetStringSize(g_font_choice, "名前の入力", 0, &tw, &th);
+        draw_text_cached(g_font_choice, "名前の入力", bx + 12, by + (34 - (float)th) * 0.5f,
+                         (SDL_Color){255, 255, 255, 255});
+    }
+    SDL_Color black = { 20, 20, 20, 255 };
+    if (mode <= 1) {
+        draw_text_cached(g_font_choice, "主人公の名前を設定してください。（全角5文字）",
+                         bx + 22, g_name_ui.prompt_y, black);
+    } else {
+        draw_text_cached(g_font_choice, "主人公の名前を設定してください。",
+                         bx + 22, g_name_ui.prompt_y, black);
+        draw_text_cached(g_font_choice, "（全角5文字）",
+                         bx + 22, g_name_ui.prompt_y + 30.0f, black);
+    }
+    for (int i = 0; i < g_name_ui.nfields; i++) {
+        SDL_FRect r = g_name_ui.field[i];
+        if (g_name_ui.labels[i][0]) {
+            float ly = (mode == 1) ? (r.y - 27.0f) : (r.y - 25.0f);
+            draw_text_cached(g_font_choice, g_name_ui.labels[i], r.x, ly, black);
+        }
+        fill_rect(r.x - 1, r.y - 1, r.w + 2, r.h + 2,
+                  g_name_ui.focus == i ? 0 : 110,
+                  g_name_ui.focus == i ? 120 : 110,
+                  g_name_ui.focus == i ? 215 : 110, 255);
+        if (g_name_ui.focus == i)
+            fill_rect(r.x - 2, r.y - 2, r.w + 4, r.h + 4, 0, 120, 215, 255);
+        fill_rect(r.x, r.y, r.w, r.h, 255, 255, 255, 255);
+        SDL_Rect clip = { (int)r.x + 2, (int)r.y + 2, (int)r.w - 4, (int)r.h - 4 };
+        SDL_SetRenderClipRect(g_ren, &clip);
+        int tw = 0, th = 0;
+        TTF_GetStringSize(g_font_choice, g_name_ui.fields[i], 0, &tw, &th);
+        draw_text_cached(g_font_choice, g_name_ui.fields[i], r.x + 9.0f,
+                         r.y + (r.h - (float)th) * 0.5f, black);
+        if (g_name_ui.focus == i && (SDL_GetTicks() / 500u) % 2u == 0u) {
+            float cx = r.x + 9.0f + (float)tw + 1.0f;
+            fill_rect(cx, r.y + 6.0f, 2.0f, r.h - 12.0f, 20, 20, 20, 255);
+        }
+        SDL_SetRenderClipRect(g_ren, NULL);
+    }
+    if (g_name_ui.error) {
+        SDL_Color red = { 190, 0, 0, 255 };
+        draw_text_font(g_font_slot_no, "名前が正しく設定されていません。",
+                       bx + 22, g_name_ui.error_y, red);
+        draw_text_font(g_font_slot_no, "全角５文字以内で設定してください。",
+                       bx + 22, g_name_ui.error_y + 20.0f, red);
+    }
+    name_ui_draw_button(g_name_ui.btn_ok, "決定", 1);
+    name_ui_draw_button(g_name_ui.btn_def, "デフォルト", 0);
+}
+
 int main(int argc, char **argv) {
     const char *pac = argc > 1 ? argv[1] : "srp.pac";
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -4743,6 +5112,11 @@ int main(int argc, char **argv) {
         }
         g_ui_ev = &ev; g_ui_have = have;
         ui_tex_frame_tick();
+        if (have && ev.type == EV_NAME && !g_name_ui.open) {
+            const char *sn = getenv("SIM_NAME");
+            if (sn && *sn) name_ui_apply_sim(sn, ev.name_mode, &have);
+            else name_ui_open(ev.name_mode);
+        }
         if (g_inj_n) inject_pump(SDL_GetTicks());
         {
             static int sim_close_done = 0;
@@ -4761,6 +5135,11 @@ int main(int argc, char **argv) {
             if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                 e.type == SDL_EVENT_MOUSE_BUTTON_UP || e.type == SDL_EVENT_MOUSE_WHEEL)
                 event_to_logical(&e);
+            if (g_name_ui.open) {
+                if (e.type == SDL_EVENT_QUIT) { running = 0; continue; }
+                name_ui_event(&e, &have);
+                continue;
+            }
             if (g_load_trans_active) {
                 Uint64 tt = SDL_GetTicks();
                 if (tt < g_load_trans_t0 + (Uint64)LTRANS_TOTAL_MS) continue;
@@ -5724,6 +6103,7 @@ int main(int argc, char **argv) {
         charaview_open_sync();
         if (vm_charaview_active() || g_cv_open) draw_charaview();
         if (g_confirm_kind) draw_confirm_dialog();
+        if (g_name_ui.open) draw_name_dialog();
         if (g_sysnotice_kind == 6 && now < g_sysnotice_until) {
             int mx0 = cfg_int("MESSAGE", "MES_POS_X", 450);
             int my0 = cfg_int("MESSAGE", "MES_POS_Y", 267);

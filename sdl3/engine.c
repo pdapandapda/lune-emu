@@ -907,13 +907,81 @@ static void tail_ident(const char *s, size_t len, char *out, size_t outsz) {
     out[m] = 0;
 }
 
+/* ---- player names: G00/0014 opens the official "名前の入力" dialog ---- */
+#define VM_PNAME_SLOTS 10
+static char g_pname_active[VM_PNAME_SLOTS][64];
+static char g_pname_default[VM_PNAME_SLOTS][64];
+static int g_pname_loaded;
+static void pname_ensure(void) {
+    if (g_pname_loaded) return;
+    g_pname_loaded = 1;
+    for (int i = 0; i < VM_PNAME_SLOTS; i++) {
+        char key[32];
+        snprintf(key, sizeof(key), "PLAYER_NAME%02d", i + 1);
+        const char *v = cfg_get("GAMESYSTEM", key);
+        char utf[64] = "";
+        if (v && *v)
+            vm_cp932_to_utf8((const unsigned char *)v, (int)strlen(v), utf, sizeof(utf));
+        snprintf(g_pname_default[i], sizeof(g_pname_default[i]), "%s", utf);
+        snprintf(g_pname_active[i], sizeof(g_pname_active[i]), "%s", utf);
+    }
+}
+const char *vm_player_name(int idx) {
+    pname_ensure();
+    if (idx < 0 || idx >= VM_PNAME_SLOTS) return "";
+    return g_pname_active[idx];
+}
+const char *vm_player_default_name(int idx) {
+    pname_ensure();
+    if (idx < 0 || idx >= VM_PNAME_SLOTS) return "";
+    return g_pname_default[idx];
+}
+void vm_player_name_set(int idx, const char *utf8) {
+    pname_ensure();
+    if (idx < 0 || idx >= VM_PNAME_SLOTS) return;
+    snprintf(g_pname_active[idx], sizeof(g_pname_active[idx]), "%s", utf8 ? utf8 : "");
+}
+void vm_player_default_name_set(int idx, const char *utf8) {
+    pname_ensure();
+    if (idx < 0 || idx >= VM_PNAME_SLOTS) return;
+    snprintf(g_pname_default[idx], sizeof(g_pname_default[idx]), "%s", utf8 ? utf8 : "");
+}
+int vm_player_name_valid(const char *utf8) {
+    if (!utf8 || !*utf8) return 0;
+    char cp[128];
+    vm_utf8_to_cp932(utf8, cp, sizeof(cp));
+    const unsigned char *p = (const unsigned char *)cp;
+    int n = 0;
+    while (*p) {
+        if (*p >= 0x81 && *p <= 0x9f && p[1]) { n++; p += 2; }
+        else if (*p >= 0xe0 && *p <= 0xfc && p[1]) { n++; p += 2; }
+        else return 0; /* half-width / ASCII / unconvertible */
+    }
+    return n >= 1 && n <= 5;
+}
+
+static void replace_player_names(const char *in, char *out, size_t outsz) {
+    /* official 0x424e30: $alpha..$epsilon -> active PLAYER_NAME01..05 */
+    size_t o = 0;
+    for (size_t i = 0; in[i] && o + 1 < outsz;) {
+        const unsigned char *p = (const unsigned char *)in + i;
+        if (p[0] == 0xEF && p[1] == 0xBC && p[2] == 0x84 &&
+            p[3] == 0xCE && p[4] >= 0xB1 && p[4] <= 0xB5) {
+            const char *r = vm_player_name((int)(p[4] - 0xB1));
+            size_t rl = strlen(r);
+            for (size_t k = 0; k < rl && o + 1 < outsz; k++) out[o++] = r[k];
+            i += 5;
+        } else {
+            out[o++] = in[i++];
+        }
+    }
+    out[o] = 0;
+}
+
 static void clean_text(const char *in, char *out, size_t outsz) {
     char a[4096];
     strip_ruby(in, a, sizeof(a));
-    replace_all(a, out, outsz, "\xef\xbc\x84\xce\xb2", "\xe6\xb5\x85\xe7\x94\xb0");
-    char b[4096];
-    snprintf(b, sizeof(b), "%s", out);
-    replace_all(b, out, outsz, "\xef\xbc\x84\xce\xb1", "");
+    replace_player_names(a, out, outsz);
 }
 
 static char g_choice_labels[12][64];
@@ -2724,16 +2792,20 @@ int vm_next(Event *ev) {
                 continue;
             }
             if (in->op == 0x14) {
-                /* MSG_FLAG (exe 0x426547): clears message/backlog metadata for
-                   N+1 lines (start.txt uses it once when starting a new game);
-                   not a text instruction.  Reset our carried text metadata. */
-                int lines = in->dlen > 0 ? nibswap(in->data[0]) : 0;
+                /* G00/0014 (exe 0x426547): official name input dialog.
+                   payload[0] selects 1..5 fields (0=single, 1=氏/名,
+                   2=+渾名, 3=+渾名1/2, 4=5 names); blocks until confirmed. */
+                int mode = in->dlen > 0 ? nibswap(in->data[0]) : 0;
+                if (mode > 4) mode = 0;
                 g_text_carry = 0; g_carry_read = 0;
                 g_carry_speaker[0] = 0;
                 g_carry_text[0] = 0;
+                ev->type = EV_NAME;
+                ev->name_mode = mode;
+                ev->speaker[0] = ev->text[0] = ev->voice[0] = 0;
                 if (getenv("SIM_TRACE"))
-                    fprintf(stderr, "[vm] G00/0014 msg flag lines=%d carry cleared\n", lines + 1);
-                continue;
+                    fprintf(stderr, "[vm] G00/0014 name input mode=%d fields=%d\n", mode, mode + 1);
+                return 1;
             }
             if (in->op == 0x51) {
                 /* TEXT_OP51 (exe 0x4268ad): status-window tail state reset

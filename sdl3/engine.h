@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdio.h>
 
-typedef enum { EV_NONE = 0, EV_TEXT, EV_CHOICE, EV_MENU, EV_END, EV_WAIT, EV_STATUS, EV_INHERIT } EvType;
+typedef enum { EV_NONE = 0, EV_TEXT, EV_CHOICE, EV_MENU, EV_END, EV_WAIT, EV_STATUS, EV_INHERIT, EV_NAME } EvType;
 
 typedef struct {
     EvType type;
@@ -17,6 +17,7 @@ typedef struct {
     char opt_label[12][64];
     char info[160];
     int wait_ms;
+    int name_mode; /* EV_NAME: 0=1 field, 1=氏/名, 2=+渾名, 3=+渾名1/2, 4=5 fields */
     int read;      /* text line already seen (official read-text bit) */
 } Event;
 
@@ -127,6 +128,11 @@ int  vm_official_fill(unsigned char *buf, uint32_t len, const char *bgm);
 int  vm_cp932_to_utf8(const unsigned char *src, int n, char *dst, size_t dsz);
 int  vm_get_macro_text(const char *name, char *out, size_t outsz);
 int  vm_utf8_to_cp932(const char *src, char *dst, size_t dsz);
+const char *vm_player_name(int idx);
+const char *vm_player_default_name(int idx);
+void vm_player_name_set(int idx, const char *utf8);
+void vm_player_default_name_set(int idx, const char *utf8);
+int  vm_player_name_valid(const char *utf8);
 
 
 int  ui_init(const char *srp_path);

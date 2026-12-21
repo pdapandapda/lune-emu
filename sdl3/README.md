@@ -1332,3 +1332,34 @@ EXTRA 属于全屏自定义 UI：EXTRA 菜单（脚本 `view` 的 EV_MENU）、C
   155ms `attention WAIT 6000` → 204ms 点击跳过 → `logo WAIT 1000` → 800ms 点击跳过 →
   `start WAIT 4000` → 1303ms 点击跳过 → `start_title WAIT 1000` → 1801ms 点击跳过 →
   1806ms `EV_MENU script=start nopts=5`，约 1.8 秒进入标题（原本约 12 秒）。
+
+## 开头「名前の入力」对话框与玩家名替换 (v3.43)
+
+- 重新逆向 `G00/0014`（exe `0x426547`）：此前误判为 MSG_FLAG/清消息元数据，实际是
+  **名字输入阻塞指令**。payload[0]（nibble 解码后）为模式 0..4，分别打开 Win32 对话框
+  资源 `0x67/0x68/0x85/0x86/0x84`（103/104/133/134/132，标题「名前の入力」）：
+  - mode 0：1 字段「主人公の名前を設定してください。（全角5文字）」（巨乳）；
+  - mode 1：氏 / 名（冥刻 `start` 的 `G00/0014 hex=01 00`）；
+  - mode 2：氏 / 名 / 渾名；
+  - mode 3：氏 / 名 / 渾名１ / 渾名２；
+  - mode 4：氏 / 名 / 朝霞からの呼び名 / 月乃からの呼び名 / 夕希からの呼び名。
+  - 按钮：`決定`（ID 1000，校验每个字段 1..5 个全角字符，否则报
+    「名前が正しく設定されていません。全角５文字以内で設定してください。」）、
+    `デフォルト`（ID 1001，恢复 `[GAMESYSTEM] PLAYER_NAME%02d` 默认值）。
+- 玩家名存储：`savedata.000 +0x1f70be` 为 10×16 字节 active names，`+0x1f715e`
+  为 10×16 字节 default names，`+0x1f71fe` 为 10×u32 是否与默认不同；文本替换函数
+  exe `0x424e30` 把 `＄α/＄β/＄γ/＄δ/＄ε` 依次替换为 active name[0..4]。
+- `engine.c`：新增 `vm_player_name/default_name/name_set/name_valid`、`EV_NAME`
+  （`Event.name_mode`）与动态 `clean_text` 占位符替换；`G00/0014` 返回 `EV_NAME` 阻塞。
+- `main.c`：实现原版布局风格的「名前の入力」模态窗（标题栏、提示、氏/名等标签、输入框、
+  決定/デフォルト按钮、错误提示、光标）；`SDL_StartTextInput` 接收 UTF-8 输入，支持退格、
+  Tab/上下切换、回车确认、Ctrl+V 粘贴；`SIM_NAME="氏,名"` 可自动填充用于自动化。
+  `sysdata_load/save` 同步 savedata 两张姓名表与差异标志，确认后立即落盘。
+- `SIM_INPUT` 新增 `text:...` 注入（SDL_EVENT_TEXT_INPUT），便于验证输入。
+- 实测：
+  - 开头点击 START 后弹出 mode=1 对话框并预填 active 名（浅田/真）；点击「デフォルト」→
+    「決定」后写回浅田/真，flags[0..1]=0；
+  - `SIM_INPUT` 注入 Backspace/`text:空`/Tab/`text:星`/Enter 后 active=`浅空/真星`，
+    flags=1,1；`SIM_NAME="夜空,星"` 同样写入；
+  - 使用该 savedata 运行 `N0_0010_010`：`＄α先生` → `夜空先生`、speaker `＄β` → `星`；
+    非法半角 `A` 确认时停留弹窗并显示两行红色错误提示。
