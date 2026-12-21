@@ -3895,6 +3895,28 @@ static int gal_open_at(float mx, float my) {
     return 0;
 }
 
+static int gal_music_click(float mx, float my) {
+    int n = vm_gallery_count();
+    for (int i = n - 1; i >= 0; i--) {
+        int tp = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        char nm[128] = "";
+        if (!vm_gallery_item(i, &tp, &x1, &y1, &x2, &y2, nm, sizeof(nm))) continue;
+        if (tp != 0x1e && tp != 0x1f) continue;
+        if (x2 <= x1 || y2 <= y1) continue;
+        if (mx < (float)x1 || mx > (float)x2 || my < (float)y1 || my > (float)y2) continue;
+        if (tp == 0x1e) {
+            if (getenv("SIM_TRACE")) fprintf(stderr, "[music] play %s\n", nm);
+            audio_on_sound(SND_BGM_STOP, NULL, 0);
+            audio_on_sound(SND_BGM_PLAY, nm, 0);
+        } else {
+            if (getenv("SIM_TRACE")) fprintf(stderr, "[music] stop\n");
+            audio_on_sound(SND_BGM_STOP, NULL, 0);
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static void draw_gallery(void) {
     if (!vm_gallery_active()) return;
     const char *base_n = vm_gallery_asset(2);
@@ -3960,6 +3982,16 @@ static void draw_gallery(void) {
                 ui_draw_crop(nd, 0.0f, 0.0f, (float)nd->w, (float)nd->h,
                              (float)x1, (float)y1, (float)w, (float)h);
             }
+        } else if (tp == 0x1e) {
+            const char *cur = audio_bgm_name();
+            int playing = cur && cur[0] && strcmp(cur, nm) == 0;
+            if ((hov || playing) && on && on->tex)
+                ui_draw_crop(on, (float)x1, (float)y1, (float)w, (float)h,
+                             (float)x1, (float)y1, (float)w, (float)h);
+        } else if (tp == 0x1f) {
+            if (hov && on && on->tex)
+                ui_draw_crop(on, (float)x1, (float)y1, (float)w, (float)h,
+                             (float)x1, (float)y1, (float)w, (float)h);
         } else if (tp == 1) {
             if (hov && on && on->tex)
                 ui_draw_crop(on, (float)x1, (float)y1, (float)w, (float)h,
@@ -3999,7 +4031,7 @@ static void draw_gallery(void) {
     /* completion percentage drawn with the sys_number 0-9 digit atlas.
        Official 0x4400b0 only paints it for CG gallery pages; HSCENE
        pages (hsmodeXX) show no counter in the top-right corner. */
-    if (base_n && strncmp(base_n, "hsmode", 6) == 0) return;
+    if (!base_n || strncmp(base_n, "cgmode", 6) != 0) return;
     int pct = vm_cg_percent();
     if (pct < 0) pct = 0;
     if (pct > 999) pct = 999;
@@ -4517,6 +4549,8 @@ int main(int argc, char **argv) {
                         }
                         continue;
                     }
+                    if (e.button.button == SDL_BUTTON_LEFT && gal_music_click(mx, my))
+                        continue;
                     if (e.button.button == SDL_BUTTON_LEFT &&
                         (gal_open_at(mx, my) || vm_gallery_click(mx, my))) {
                         have = 0; want_advance = 0;

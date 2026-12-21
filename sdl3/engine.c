@@ -333,6 +333,7 @@ static char g_gal_assets[4][64];
 static int g_gal_active;
 static int g_charaview_active; /* G40/003e: EXTRA character viewer (CHARAVIEW) open */
 static int g_gal_yield;      /* set by G40/0x3c; G10 GOTO yields one frame */
+static int g_gal_wait_mus;   /* MUSMODE page: type2 terminator waits for nav */
 static char g_gal_nav[64];
 static char g_gal_scene[64];   /* pending type-0x14 HS scene replay name */
 static int g_replay_active;    /* HSCENE scene is replaying on top of view */
@@ -1469,6 +1470,7 @@ int vm_set_entry(const char *name) {
     g_bg_mode = 0;
     g_gal_active = 0;
     g_gal_yield = 0;
+    g_gal_wait_mus = 0;
     g_gal_n = 0;
     g_gal_nav[0] = 0;
     g_gal_scene[0] = 0;
@@ -1649,6 +1651,7 @@ const char *vm_gallery_take_scene(void) {
     g_gal_scene[0] = 0;
     g_gal_active = 0;
     g_gal_yield = 0;
+    g_gal_wait_mus = 0;
     g_gal_n = 0;
     g_gal_nav[0] = 0;
     g_replay_active = 1;
@@ -2502,6 +2505,22 @@ int vm_next(Event *ev) {
     g_roulette_active = 0;
     for (int iter = 0; iter < 20000; iter++) {
         if (g_finished || !g_cur) { ev->type = EV_END; return 1; }
+        if (g_gal_wait_mus) {
+            if (g_gal_nav[0]) {
+                char nav[64];
+                snprintf(nav, sizeof(nav), "%s", g_gal_nav);
+                g_gal_nav[0] = 0;
+                g_gal_wait_mus = 0;
+                int idx = find_label(g_cur, nav);
+                if (idx >= 0) { g_ip = idx; continue; }
+            } else if (!g_gal_active) {
+                g_gal_wait_mus = 0;
+            } else {
+                ev->type = EV_WAIT;
+                ev->wait_ms = 16;
+                return 1;
+            }
+        }
         if (g_ip >= g_cur->n_ins) {
             if (!stack_pop()) { g_finished = 1; ev->type = EV_END; return 1; }
             continue;
@@ -2801,10 +2820,10 @@ int vm_next(Event *ev) {
             }
             else if (in->op == 0x28) {
                 var_clear(1);
-                g_gal_active = 0; g_gal_yield = 0; g_gal_n = 0; g_gal_nav[0] = 0;
+                g_gal_active = 0; g_gal_yield = 0; g_gal_wait_mus = 0; g_gal_n = 0; g_gal_nav[0] = 0;
             }
             else if (in->op == 0x29) {
-                g_gal_active = 0; g_gal_yield = 0; g_gal_n = 0; g_gal_nav[0] = 0;
+                g_gal_active = 0; g_gal_yield = 0; g_gal_wait_mus = 0; g_gal_n = 0; g_gal_nav[0] = 0;
                 parse_menu_on(in);
             }
             else if (in->op == 0x2b) { parse_menu_def(in); }
@@ -2855,6 +2874,7 @@ int vm_next(Event *ev) {
                 }
                 g_gal_active = 1;
                 g_gal_yield = 1;       /* G10 GOTO at loop end yields one frame */
+                g_gal_wait_mus = 0;
                 g_replay_active = 0;
                 g_charaview_active = 0;
             } else if (in->op == 0x0046 && n >= 10) {
@@ -2895,6 +2915,19 @@ int vm_next(Event *ev) {
                         if (getenv("SIM_TRACE"))
                             fprintf(stderr, "[gallery] cell type20 (%d,%d)-(%d,%d) %s seen=%d\n",
                                     g->x1, g->y1, g->x2, g->y2, g->names, g->seen);
+                    } else if (g->type == 0x1e || g->type == 0x1f) {
+                        if (getenv("SIM_TRACE"))
+                            fprintf(stderr, "[gallery] cell type%d (%d,%d)-(%d,%d) %s\n",
+                                    g->type, g->x1, g->y1, g->x2, g->y2, g->names);
+                    } else if (g->type == 2 && g_gal_active &&
+                               strncasecmp(g_gal_assets[2], "musmode", 7) == 0) {
+                        /* MUSMODE branch has no G10 loop after its type2
+                           terminator; hold the script on this wait until the
+                           RETURN/MENU nav button is clicked. */
+                        g_gal_wait_mus = 1;
+                        if (getenv("SIM_TRACE"))
+                            fprintf(stderr, "[gallery] music page ready (%d cells), wait nav=%s\n",
+                                    g_gal_n, g->names);
                     }
                     g_gal_n++;
                 }
@@ -2904,6 +2937,7 @@ int vm_next(Event *ev) {
                    driven by the game's _charaview macro. */
                 g_gal_active = 0;
                 g_gal_yield = 0;
+                g_gal_wait_mus = 0;
                 g_gal_n = 0;
                 g_gal_nav[0] = 0;
                 g_gal_scene[0] = 0;

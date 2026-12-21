@@ -981,3 +981,29 @@ NO / 右键 / ESC 关闭对话框并停留在当前画面；YES 才执行 `g_wan
 切换角色/衣装(7种)/表情(12种)/背景(73种)、缩放移动重置隐藏返回均正常，关闭后
 回到 EXTRA 菜单；冥刻学园 7 名角色/200 背景，CHARA05 出现ポーズ选择且切换姿势
 生效，存档隔离目录测试无越界。
+
+## EXTRA ミュージックギャラリー实现 (v3.27)
+
+此前 EXTRA 菜单的 MUSIC GALLERY 点击后没有音乐鉴赏页：一是脚本 MUSMODE01 分支
+没有像 CG/HSCENE 那样在末尾带 G10 循环，G40/0046 type2 终止项执行后脚本会直接
+落进下一个 FLOW01 分支并覆盖成剧情流程图；二是 gallery 绘制/点击只处理
+type10/20/1，音乐 cell 的 type30(曲目) 与 type31(STOP) 完全没接入，而且完成率
+数字也会误画到非 CG 页面上。
+
+现已实现：
+- 引擎 `G40/0046` 记录 type30/31 cell（x1,y1-x2,y2 + BGM 名 / STOP），并在
+  MUSMODE 页（asset[2]=musmode）遇到 type2 MENU 终止项时挂起脚本（`g_gal_wait_mus`），
+  每 16ms 返回 EV_WAIT 直到点击 RETURN(MENU) 导航；导航后跳转 `MENU` 标签回到
+  EXTRA 菜单。不再落入 FLOW01 分支。
+- 渲染：底图用 `musmode` 全屏，hover 或当前正在播放的曲目 cell 叠画 `musmode_on`
+  对应矩形（白色高亮条）；STOP/ RETURN 等按钮 hover 也叠画高亮；完成率数字只对
+  `cgmodeXX` 页面绘制，音乐/回想/流程图页面不再出现多余百分比。
+- 点击：type30 cell 调用 `SND_BGM_STOP + SND_BGM_PLAY(name)` 播放 `mus.pac` 中同名
+  曲目（同名重播会从头开始）；type31 STOP 调用 `SND_BGM_STOP` 停止 BGM；RETURN
+  返回 EXTRA 菜单后按脚本重新播放菜单 BGM02。
+
+实测：2018 版 MUSIC GALLERY 显示 22 首曲目 + STOP + RETURN，hover 高亮对应白条，
+点选 BGM03 日志 `[music] play BGM03` / `[audio] BGM BGM03` 生效，移开鼠标后该行
+保持播放高亮；点 STOP 后 `[audio]` 停止且无高亮；点 RETURN 回到 EXTRA 菜单。
+冥刻学园版显示 21 首曲目，hover / 播放 BGM01 / STOP 正常，页面对齐官方
+`musmode`/`musmode_on` 素材。
