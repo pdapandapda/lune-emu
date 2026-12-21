@@ -431,8 +431,15 @@ static uint64_t mono_ms(void) {
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000u);
 }
 
+static int g_anim_protect = -1;   /* exe [this+0x79c81e]: layer slot
+    skipped by 0x41a990 during layer clears (G20/0x1f6 sets it, 0x1f7
+    resets to 0xffffffff).  Used for persistent overlays like filter001. */
 static void anim_clear(void) {
     memset(g_anims, 0, sizeof(g_anims));
+}
+static void anim_clear_layers(void) {
+    for (int i = 0; i < ANIM_MAX; i++)
+        if (i != g_anim_protect) memset(&g_anims[i], 0, sizeof(g_anims[i]));
 }
 
 static void anim_set(const uint8_t *raw, uint32_t n) {
@@ -1016,6 +1023,7 @@ static void do_sound(Ins *in, Event *ev) {
     case 0x00ca: case 0x012e: kind = SND_SE_STOP; break;
     case 0x0065: kind = SND_VOICE_STOP; break; /* 2018 engine: stop voice/loop channel */
     case 0x0192: kind = SND_VOICE_STOP; break;
+    case 0x00c9:
     case 0x0196:
         /* 2018 engine SE variant: [00 00][u16 0x270f=9999] + SE name at +4 */
         kind = SND_SE_PLAY; name = (n > 4) ? tmp + 4 : ""; break;
@@ -1951,7 +1959,7 @@ static void parse_gfx(Ins *in) {
            name at +3; it also calls 0x41a990 and swaps the background (used
            by N0_0040_012[4] G20/0001 fm_005_0003 etc.). */
         if (in->op != 0x0002) {
-            anim_clear();
+            anim_clear_layers();
             g_char_n = 0;
             g_dummy_block = 0;
         }
@@ -2002,7 +2010,7 @@ static void parse_gfx(Ins *in) {
            over the narration that follows. */
         g_char_n = 0;
         g_dummy_block = 0;
-        anim_clear();   /* exe 0x429d59 calls 0x41a990: same 10 layer slots as 0x6e */
+        anim_clear_layers();   /* exe 0x429d59 calls 0x41a990 (skips protected slot) */
     } else if (in->op == 0x0008) {
         /* special effect / eyecatch layer: 6 u16 args + image name at +12 */
         if (n > 12) {
@@ -2024,7 +2032,7 @@ static void parse_gfx(Ins *in) {
         if (*sp == ',') sp++;
         memset(g_chars, 0, sizeof(g_chars));
         g_dummy_block = 0;
-        anim_clear();   /* exe 0x42a09c calls 0x41a990 before laying out the new case */
+        anim_clear_layers();   /* exe 0x42a09c calls 0x41a990 before laying out the new case */
         for (int k = 0; k < cnt; k++) {
             char *comma = strchr(sp, ',');
             if (comma) *comma = 0;
@@ -2103,9 +2111,19 @@ static void parse_gfx(Ins *in) {
         g_time_show = show;
         if (getenv("SIM_TRACE"))
             fprintf(stderr, "[gfx] TIME show=%d img=%s\n", show, g_time_name);
+    } else if (in->op == 0x01f6) {
+        /* protected layer slot: [slot u16] -> [this+0x79c81e] (exe 0x42ab52 /
+           0x42ac32).  Layer clears via 0x41a990 skip this slot so an overlay
+           sprite (e.g. filter001 in slot 9) survives G20/00c8/00cb. */
+        if (n >= 2) g_anim_protect = (int)(tmp[0] | (tmp[1] << 8));
+        if (getenv("SIM_TRACE"))
+            fprintf(stderr, "[gfx] LAYER_PROTECT slot=%d\n", g_anim_protect);
     } else if (in->op == 0x01f7) {
-        /* reset time overlay animation state */
-        g_time_show = 0;
+        /* clear protected layer slot: exe writes 0xffffffff to [this+0x79c81e]
+           (old 0x42aba4 / yk 0x42ac84).  Not a TIME HUD reset: TIME visibility
+           is controlled by G20/01f5. */
+        g_anim_protect = -1;
+        if (getenv("SIM_TRACE")) fprintf(stderr, "[gfx] LAYER_PROTECT cleared\n");
     } else if (in->op == 0x01ff) {
         /* GLOW gauge: [mode u8][variable name]; exe 0x457b00 only shows on
            mode==1, reads $var (0..100) for the gauge width. */
