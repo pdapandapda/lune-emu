@@ -15,6 +15,7 @@
 #include <math.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <dirent.h>
 
 static void sysdata_sync_display(void);
 static void sysdata_apply_display(void);
@@ -2486,15 +2487,15 @@ static void draw_bg_layer(int kind, UiTex *tex, float alpha) {
 }
 
 static void init_save_dir(const char *pac) {
+    snprintf(g_pac_dir, sizeof(g_pac_dir), "%s", pac ? pac : "");
+    char *sl = strrchr(g_pac_dir, '/');
+    if (sl) sl[1] = 0; else g_pac_dir[0] = 0;
     const char *e = getenv("SIM_SAVE_DIR");
     if (e && *e) {
         size_t n = strlen(e);
         snprintf(g_save_dir, sizeof(g_save_dir), "%s%s", e, (n && e[n - 1] == '/') ? "" : "/");
         return;
     }
-    snprintf(g_pac_dir, sizeof(g_pac_dir), "%s", pac ? pac : "");
-    char *sl = strrchr(g_pac_dir, '/');
-    if (sl) sl[1] = 0; else g_pac_dir[0] = 0;
     snprintf(g_save_dir, sizeof(g_save_dir), "%ssave/", g_pac_dir);
 }
 
@@ -2504,6 +2505,240 @@ static void slot_paths(int slot, char *dat, size_t dn, char *bmp, size_t bn) {
 }
 static void inherit_path(int slot, char *dat, size_t dn) {
     if (dat && dn) snprintf(dat, dn, "%sinheritdata.%03d", g_save_dir, slot);
+}
+
+/* ---- G40/0019 previous-game inheritdata loader -----------------------
+   The official exe locates the previous title's save directory from
+   HKLM\SOFTWARE\ルネ\冥刻学園受胎偏 value Dir, then opens
+   <Dir>\save\inheritdata.%03d.  On Linux/Android we resolve the previous
+   save folder without a Windows registry (SIM_PREV_SAVE_DIR, LOAD_REG_KEY
+   sibling directory, sibling scan, or current save dir) and load the same
+   official 42,631-byte slot files.  On selection the $glo/$map variable
+   banks (the first 0x2f4 bytes prefix of the old save) are restored, which
+   is what 90_01_opening checks via $glo[7]/$glo[8]. */
+#define INH_LOAD_MAX 12
+typedef struct { int slot; char path[900]; char summary[200]; } InhLoadEnt;
+static InhLoadEnt g_inh_load[INH_LOAD_MAX];
+static int g_inh_load_n;
+static int g_inh_load_open;
+static char g_prev_save_dir[900];
+static int g_prev_save_done;
+
+static int inherit_name_slot(const char *n) {
+    if (!n || strncmp(n, "inheritdata.", 12) != 0) return -1;
+    const char *p = n + 12;
+    if (!(p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9' &&
+          p[2] >= '0' && p[2] <= '9' && p[3] == 0)) return -1;
+    return (p[0] - '0') * 100 + (p[1] - '0') * 10 + (p[2] - '0');
+}
+
+static void inherit_dir_slash(const char *src, char *out, size_t osz) {
+    snprintf(out, osz, "%s", src ? src : "");
+    size_t l = strlen(out);
+    if (l && out[l - 1] != '/' && l + 1 < osz) {
+        out[l] = '/'; out[l + 1] = 0;
+    }
+}
+
+static int inherit_dir_has_files(const char *dir) {
+    if (!dir || !*dir) return 0;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    struct dirent *de; int ok = 0;
+    while ((de = readdir(d))) {
+        if (inherit_name_slot(de->d_name) >= 0) { ok = 1; break; }
+    }
+    closedir(d);
+    return ok;
+}
+
+static int inherit_try_prev(const char *parent, const char *name, char *out, size_t osz) {
+    char path[1200], sub[1200];
+    if (!name || !*name) return 0;
+    snprintf(path, sizeof(path), "%s%ssave/", parent, name);
+    if (inherit_dir_has_files(path)) { snprintf(out, osz, "%s", path); return 1; }
+    snprintf(path, sizeof(path), "%s%s/", parent, name);
+    if (inherit_dir_has_files(path)) { snprintf(out, osz, "%s", path); return 1; }
+    (void)sub;
+    return 0;
+}
+
+static const char *inherit_load_prev_dir(void) {
+    if (g_prev_save_done) return g_prev_save_dir;
+    g_prev_save_done = 1;
+    g_prev_save_dir[0] = 0;
+    const char *env = getenv("SIM_PREV_SAVE_DIR");
+    if (env && *env) {
+        char base[900], sub[900];
+        inherit_dir_slash(env, base, sizeof(base));
+        if (inherit_dir_has_files(base))
+            snprintf(g_prev_save_dir, sizeof(g_prev_save_dir), "%s", base);
+        else {
+            snprintf(sub, sizeof(sub), "%ssave/", base);
+            if (inherit_dir_has_files(sub))
+                snprintf(g_prev_save_dir, sizeof(g_prev_save_dir), "%s", sub);
+            else
+                snprintf(g_prev_save_dir, sizeof(g_prev_save_dir), "%s", base);
+        }
+        return g_prev_save_dir;
+    }
+    /* parent of current game directory (g_pac_dir ends with '/' or is empty) */
+    char game[900];
+    snprintf(game, sizeof(game), "%s", g_pac_dir);
+    size_t gl = strlen(game);
+    while (gl > 1 && game[gl - 1] == '/') game[--gl] = 0;
+    char parent[900];
+    const char *sl = strrchr(game, '/');
+    if (sl) {
+        size_t n = (size_t)(sl - game + 1);
+        if (n >= sizeof(parent)) n = sizeof(parent) - 1;
+        memcpy(parent, game, n); parent[n] = 0;
+    } else snprintf(parent, sizeof(parent), "./");
+    /* LOAD_REG_KEY=SOFTWARE\ルネ\冥刻学園受胎偏 -> last path component */
+    char regname[256] = "";
+    const char *rk = cfg_get("INHERITLOAD", "LOAD_REG_KEY");
+    if (rk && *rk) {
+        const char *last = strrchr(rk, '\\');
+        const char *sfx = strrchr(rk, '/');
+        if (sfx && (!last || sfx > last)) last = sfx;
+        const char *comp = last ? last + 1 : rk;
+        vm_cp932_to_utf8((const unsigned char *)comp, (int)strlen(comp),
+                         regname, sizeof(regname));
+        if (inherit_try_prev(parent, regname, g_prev_save_dir, sizeof(g_prev_save_dir)))
+            return g_prev_save_dir;
+        /* registry key uses 偏 while game folders may use 編 / 学/學 variants */
+        static const char *alt[] = {
+            "冥刻学園受胎編", "冥刻学園受胎偏", "冥刻学园受胎偏",
+            "冥刻学园受胎编", "冥刻學園受胎偏", "冥刻學園受胎編", NULL
+        };
+        for (int i = 0; alt[i]; i++)
+            if (inherit_try_prev(parent, alt[i], g_prev_save_dir, sizeof(g_prev_save_dir)))
+                return g_prev_save_dir;
+    }
+    /* generic sibling scan: any sibling game folder with save/inheritdata.* */
+    DIR *pd = opendir(parent);
+    if (pd) {
+        struct dirent *de;
+        while ((de = readdir(pd))) {
+            if (de->d_name[0] == '.') continue;
+            char cand[900];
+            snprintf(cand, sizeof(cand), "%s%s", parent, de->d_name);
+            if (!strcmp(cand, game)) continue;
+            if (inherit_try_prev(parent, de->d_name, g_prev_save_dir, sizeof(g_prev_save_dir)))
+                break;
+        }
+        closedir(pd);
+    }
+    if (!g_prev_save_dir[0] && inherit_dir_has_files(g_save_dir))
+        snprintf(g_prev_save_dir, sizeof(g_prev_save_dir), "%s", g_save_dir);
+    return g_prev_save_dir;
+}
+
+static void inherit_read_summary(const char *path, char *out, size_t osz) {
+    if (!out || !osz) return;
+    out[0] = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    unsigned char b[0x190];
+    memset(b, 0, sizeof(b));
+    size_t n = fread(b, 1, sizeof(b), f);
+    fclose(f);
+    if (n > 0x10) {
+        size_t l = 0;
+        while (0x10 + l < n && l < 0x180 && b[0x10 + l]) l++;
+        if (l > 0) vm_cp932_to_utf8(b + 0x10, (int)l, out, osz);
+    }
+    if (!out[0]) snprintf(out, osz, "(inherit data)");
+}
+
+static int inh_cmp(const void *a, const void *b) {
+    return ((const InhLoadEnt *)a)->slot - ((const InhLoadEnt *)b)->slot;
+}
+
+static int inherit_load_prepare(void) {
+    g_inh_load_n = 0;
+    g_inh_load_open = 0;
+    const char *dir = inherit_load_prev_dir();
+    if (!dir || !*dir) return 0;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        int slot = inherit_name_slot(de->d_name);
+        if (slot < 0 || g_inh_load_n >= INH_LOAD_MAX) continue;
+        InhLoadEnt *e = &g_inh_load[g_inh_load_n++];
+        memset(e, 0, sizeof(*e));
+        e->slot = slot;
+        snprintf(e->path, sizeof(e->path), "%s%s", dir, de->d_name);
+        inherit_read_summary(e->path, e->summary, sizeof(e->summary));
+    }
+    closedir(d);
+    qsort(g_inh_load, (size_t)g_inh_load_n, sizeof(g_inh_load[0]), inh_cmp);
+    if (getenv("SIM_TRACE")) {
+        fprintf(stderr, "[inherit] prev save dir=%s files=%d\n",
+                dir && *dir ? dir : "(none)", g_inh_load_n);
+        for (int i = 0; i < g_inh_load_n; i++)
+            fprintf(stderr, "[inherit]   slot=%03d %s\n", g_inh_load[i].slot, g_inh_load[i].path);
+    }
+    return g_inh_load_n;
+}
+
+/* Official G40/0019 inheritance restores only the prefix variables stored
+   at 0x190 ($glo[256]) and 0x290 ($map[100]); scene/script state is not
+   loaded from the previous title. */
+static int inherit_load_apply_slot(int idx) {
+    if (idx < 0 || idx >= g_inh_load_n) return 0;
+    FILE *f = fopen(g_inh_load[idx].path, "rb");
+    if (!f) return 0;
+    unsigned char b[0x2f4];
+    size_t n = fread(b, 1, sizeof(b), f);
+    fclose(f);
+    if (n < sizeof(b)) {
+        if (getenv("SIM_TRACE"))
+            fprintf(stderr, "[inherit] short/invalid inherit file %s (%zu bytes)\n",
+                    g_inh_load[idx].path, n);
+        return 0;
+    }
+    for (int i = 0; i < 256; i++) vm_var_set(2, i, b[0x190 + i]);
+    for (int i = 0; i < 100; i++) vm_var_set(3, i, b[0x290 + i]);
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[inherit] loaded slot=%03d glo7=%d glo8=%d map0=%d file=%s\n",
+                g_inh_load[idx].slot, vm_var_get(2, 7), vm_var_get(2, 8),
+                vm_var_get(3, 0), g_inh_load[idx].path);
+    return 1;
+}
+
+static void draw_inherit_load_ui(Event *ev, int sel) {
+    (void)ev;
+    if (sel < 0) sel = 0;
+    if (sel >= g_inh_load_n) sel = g_inh_load_n > 0 ? g_inh_load_n - 1 : 0;
+    SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 190);
+    SDL_FRect full = { 0, 0, (float)WIN_W, (float)WIN_H };
+    SDL_RenderFillRect(g_ren, &full);
+    draw_text("前作の引き継ぎデータを選択", 430, 95, (SDL_Color){255, 240, 200, 255});
+    int gx = 90, gy = 150, cw = 220, ch = 230, gap = 12;
+    for (int i = 0; i < g_inh_load_n; i++) {
+        int cx = gx + (i % 5) * (cw + gap);
+        int cy = gy + (i / 5) * (ch + gap);
+        SDL_SetRenderDrawColor(g_ren, 28, 34, 48, 230);
+        SDL_FRect r = { (float)cx, (float)cy, (float)cw, (float)ch };
+        SDL_RenderFillRect(g_ren, &r);
+        SDL_Color bd = (i == sel) ? (SDL_Color){255, 210, 90, 255} : (SDL_Color){130, 140, 160, 255};
+        SDL_SetRenderDrawColor(g_ren, bd.r, bd.g, bd.b, 255);
+        SDL_RenderRect(g_ren, &r);
+        char no[32];
+        snprintf(no, sizeof(no), "No.%03d", g_inh_load[i].slot);
+        draw_text(no, (float)(cx + 12), (float)(cy + 12), bd);
+        char cut[200];
+        snprintf(cut, sizeof(cut), "%s", g_inh_load[i].summary);
+        size_t l = strlen(cut);
+        if (l > 56) { l = 56; while (l > 0 && ((unsigned char)cut[l] & 0xc0) == 0x80) l--; cut[l] = 0; }
+        draw_text(cut, (float)(cx + 12), (float)(cy + 48), (SDL_Color){230, 230, 230, 255});
+        draw_text("前作クリアデータ", (float)(cx + 12), (float)(cy + 198), (SDL_Color){160, 170, 190, 255});
+    }
+    draw_text("[クリック/ENTER] 読み込む  [ESC/右クリック] やめる", 370, 655,
+              (SDL_Color){220, 224, 235, 255});
 }
 
 /* ---- official system save (savedata.000, 2,063,470 bytes) ----
@@ -3946,7 +4181,7 @@ static int ext_twb_allowed(const Event *ev, int have) {
     if (g_sl_open || g_sys_open || g_log_open || g_text_hidden) return 0;
     if (title_menu_state(ev, have)) return 0;
     if (extra_ui_active()) return 0;
-    if (ev->type == EV_END || ev->type == EV_STATUS || ev->type == EV_NAME) return 0;
+    if (ev->type == EV_END || ev->type == EV_STATUS || ev->type == EV_NAME || ev->type == EV_INHERIT_LOAD) return 0;
     return 1;
 }
 
@@ -5124,6 +5359,33 @@ int main(int argc, char **argv) {
             if (sn && *sn) name_ui_apply_sim(sn, ev.name_mode, &have);
             else name_ui_open(ev.name_mode);
         }
+        if (have && ev.type == EV_INHERIT_LOAD && !g_inh_load_open) {
+            if (inherit_load_prepare() <= 0) {
+                if (getenv("SIM_TRACE"))
+                    fprintf(stderr, "[inherit] no previous inheritdata found; skipping\n");
+                vm_inherit_load_resolve(-1);
+                have = 0; sel = 0;
+            } else {
+                const char *sih = getenv("SIM_INHERIT_SLOT");
+                if (sih && *sih) {
+                    int want = atoi(sih), pick = -1;
+                    for (int i = 0; i < g_inh_load_n; i++)
+                        if (g_inh_load[i].slot == want) { pick = i; break; }
+                    if (pick < 0 && want >= 0 && want < g_inh_load_n) pick = want;
+                    int slot = pick >= 0 ? g_inh_load[pick].slot : -1;
+                    if (pick >= 0 && inherit_load_apply_slot(pick))
+                        push_toast("inherit data loaded");
+                    else slot = -1;
+                    vm_inherit_load_resolve(slot);
+                    have = 0; sel = 0;
+                } else {
+                    g_inh_load_open = 1;
+                    sel = 0;
+                    if (getenv("SIM_TRACE"))
+                        fprintf(stderr, "[inherit] load UI open (%d files)\n", g_inh_load_n);
+                }
+            }
+        }
         if (g_inj_n) inject_pump(SDL_GetTicks());
         {
             static int sim_close_done = 0;
@@ -5334,6 +5596,27 @@ int main(int argc, char **argv) {
                     if (extra_ui_active()) continue;
                     g_log_open = 1; g_log_page = 0; continue;
                 }
+                if (have && ev.type == EV_INHERIT_LOAD) {
+                    if (k == SDLK_ESCAPE) {
+                        vm_inherit_load_resolve(-1);
+                        g_inh_load_open = 0;
+                        have = 0; sel = 0;
+                    } else if (k == SDLK_LEFT) { if (sel % 5 > 0) sel--; }
+                    else if (k == SDLK_RIGHT) { if (sel % 5 < 4 && sel + 1 < g_inh_load_n) sel++; }
+                    else if (k == SDLK_UP) { if (sel >= 5) sel -= 5; }
+                    else if (k == SDLK_DOWN) { if (sel + 5 < g_inh_load_n) sel += 5; }
+                    else if (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE) {
+                        if (sel >= 0 && sel < g_inh_load_n && inherit_load_apply_slot(sel)) {
+                            push_toast("inherit data loaded");
+                            vm_inherit_load_resolve(g_inh_load[sel].slot);
+                        } else {
+                            vm_inherit_load_resolve(-1);
+                        }
+                        g_inh_load_open = 0;
+                        have = 0; sel = 0;
+                    }
+                    continue;
+                }
                 if (have && ev.type == EV_INHERIT) {
                     if (k == SDLK_ESCAPE) {
                         vm_inherit_resolve(-1);
@@ -5414,6 +5697,26 @@ int main(int argc, char **argv) {
                 }
                 if (g_text_hidden) { g_text_hidden = 0; continue; }
                 if (vm_dummy_block()) continue; /* transparent blocking layer */
+                if (have && ev.type == EV_INHERIT_LOAD) {
+                    if (e.button.button == SDL_BUTTON_RIGHT) {
+                        vm_inherit_load_resolve(-1);
+                        g_inh_load_open = 0;
+                        have = 0; sel = 0;
+                    } else if (e.button.button == SDL_BUTTON_LEFT) {
+                        int si = inherit_slot_at(mx, my);
+                        if (si >= 0 && si < g_inh_load_n) {
+                            if (inherit_load_apply_slot(si)) {
+                                push_toast("inherit data loaded");
+                                vm_inherit_load_resolve(g_inh_load[si].slot);
+                            } else {
+                                vm_inherit_load_resolve(-1);
+                            }
+                            g_inh_load_open = 0;
+                            have = 0; sel = 0;
+                        }
+                    }
+                    continue;
+                }
                 if (have && ev.type == EV_INHERIT) {
                     if (e.button.button == SDL_BUTTON_RIGHT) {
                         vm_inherit_resolve(-1);
@@ -6088,6 +6391,7 @@ int main(int argc, char **argv) {
             if (vm_roulette_state(&rp, &rr, &rn)) draw_roulette_ui(rp, rr, rn);
         }
         if (have && ev.type == EV_INHERIT) draw_inherit_ui(&ev, sel);
+        if (have && ev.type == EV_INHERIT_LOAD) draw_inherit_load_ui(&ev, sel);
 
         if (g_want_old_snap) {
             if (g_old_snap) SDL_DestroySurface(g_old_snap);

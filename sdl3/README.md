@@ -1398,3 +1398,46 @@ EXTRA 属于全屏自定义 UI：EXTRA 菜单（脚本 `view` 的 EV_MENU）、C
   （1,889,366 字节，316 条目，配置尾部偏移 `0x1c3ccd`）；启动日志显示配置源
   `patch/srp_5.pac`，脚本归档按 `srp.pac(316)` + `patch/srp_5.pac(316)` 合并，
   `0001_N4_0080_010` 对白输出简体中文（如「到达学园后，我没有回答惠理老师的话，下车走了出来。」）。
+
+## 胎動編前作继承读取与脚本目标空白修复 (v3.45)
+
+- 官方机制（`冥刻學園胎動編.exe`）：`90_01_opening` 选择读取前作后执行 `G40/0019`
+  （exe handler `0x43c260`，调用自 G40 分发表 `0x42c275`）：
+  - 配置 `[INHERITLOAD] LOAD_REG_KEY=SOFTWARE\ルネ\冥刻学園受胎偏`，exe 用
+    `RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_READ, &hkey)` + `RegQueryValueExA(hkey, "Dir")`
+    取得前作安装目录，再拼 `%s\save\`（exe `0x43cfdf..0x43d0a8`），列出
+    `%sinheritdata.%03d`；默认路径方案也支持 `%s\` 回退。
+  - 前作通关时 `90_05_end` 的 `G40/0018` 写出 `inheritdata.NNN`（42,631 字节官方槽快照）。
+  - 槽快照布局：`$glo[256]@0x190`、`$map[100]@0x290`，变量区止于 `0x2f4`；exe 预读
+    `0x2f4` 前缀（`0x456180` handler 调用自 `0x4508c7`），选择后恢复这两个变量 bank；
+    `90_01_opening[7]/[8]` 用 `$glo[7]>=1 || $glo[8]>=1` 判断继承是否生效。
+- 模拟器实现（无 Windows 注册表）：
+  - `engine.c` 新增 `EV_INHERIT_LOAD`、`G40/0019` 返回阻塞事件、`vm_inherit_load_resolve()`；
+  - `main.c` 新增 `inherit_load_prev_dir()`：`SIM_PREV_SAVE_DIR` 显式指定（可给前作目录或
+    其 `save/`）；否则由当前 `srp.pac` 目录的父目录 + `LOAD_REG_KEY` 末段尝试前作目录
+    （并试 `学/學`、`偏/編` 变体及常见目录名）；再扫描同级目录中任意带
+    `save/inheritdata.*` 的文件夹；最后回退当前 `save/`。
+  - `G40/0019` 扫描 `inheritdata.NNN`（读取 `0x10` 摘要显示），弹出 5×2 选择界面；鼠标/
+    方向键/Enter/ESC/右键操作。选择后复制文件 `0x190..0x28f` 到 `$glo`、`0x290..0x2f3`
+    到 `$map`；取消/无文件返回 -1，脚本继续显示「开始游戏时不读取存档，可以吗？」。
+  - 自动化钩子 `SIM_INHERIT_SLOT=1`（按槽号或索引自动选择），`SIM_SAVE_DIR` 与
+    `SIM_PREV_SAVE_DIR` 可分离测试。另修正 `init_save_dir()` 在设置了 `SIM_SAVE_DIR` 时
+    不填充 `g_pac_dir` 的问题。
+- 同时修复 `G10/0001/0002/0004` 的脚本/标签目标未 trim 的问题：胎動編脚本含前导空格目标
+  `" 90_03_root_black"`、`" 90_04root_white"`，此前日志出现
+  `[warn] script not found:  90_03_root_black` 并在 `90_04root_white` 处空转/直接 END；
+  现 `do_goto()` 与 IF_GOTO 统一 `trim_ws()`，两脚本均正常加载（实测输出「对了……确实，
+  那个时候……」/「等等，请冷静！你们两个都冷静下来！」等对白）。
+- 实测：
+  - 临时前作目录 `/tmp/lune_prev_test/inheritdata.001`（复制自旧作 `savedata.101`，
+    `$glo[7]=2,$glo[8]=1`）：
+    - `SIM_INHERIT_SLOT=1`：日志 `[inherit] prev save dir=... files=1`、
+      `loaded slot=001 glo7=2 glo8=1` → `90_01_opening[7] G10/0004 OP1` →
+      `[11] G10/0000`，跳过「开始游戏时不读取存档」并进入故事梗概询问；
+    - 界面实测：`SIM_SHOT_DELAY=500` 截图显示「前作の引き継ぎデータを選択」/`No.001`/
+      摘要「リオと玲奈」/底部操作提示正常；`SIM_INPUT='click:200,265@800'` 点击槽位后
+      恢复变量并继续 OP1。
+  - 空前作目录：`[inherit] files=0` → `resolved slot=-1` → `90_01_opening[9]`
+    「开始游戏时不读取存档，可以吗？」正常出现，不阻塞。
+  - 旧作目录 `/mnt/E/PC/ルネ/冥刻学園受胎編/save` 当前只有 `savedata.*` 无 `inheritdata.*`；
+    需先在前作结局触发「保存继承数据」（`G40/0018`）生成，或把继承档放入 `SIM_PREV_SAVE_DIR`。

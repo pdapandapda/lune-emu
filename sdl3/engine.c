@@ -20,6 +20,17 @@ static uint8_t nibswap(uint8_t b) {
     return (uint8_t)(((b & 0x0f) << 4) | (b >> 4));
 }
 
+/* Several 2018 scripts pad branch/script targets with spaces
+   (e.g. " 90_03_root_black"); trim leading/trailing ASCII whitespace. */
+static char *trim_ws(char *s) {
+    if (!s) return s;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    size_t l = strlen(s);
+    while (l > 0 && (s[l - 1] == ' ' || s[l - 1] == '\t' ||
+                     s[l - 1] == '\r' || s[l - 1] == '\n')) s[--l] = 0;
+    return s;
+}
+
 typedef struct {
     char name[64];
     const uint8_t *data;
@@ -113,6 +124,7 @@ static int g40_ui1_on, g40_ui2_on;
 static int g40_b9, g40_bd, g40_c1;
 static int g40_flag16 = 1;
 static int g40_inherit_pending;
+static int g40_inherit_load_pending;
 
 /* ------------------------------------------------------------------ */
 /* script-driven menus: G10/0x29 MENU_ON, 0x2b MENU_DEF, 0x32 title   */
@@ -1064,6 +1076,11 @@ void vm_inherit_resolve(int slot) {
     g40_inherit_pending = 0;
     if (getenv("SIM_TRACE")) fprintf(stderr, "[vm] G40/0018 inherit resolved slot=%d\n", slot);
 }
+int vm_inherit_load_pending(void) { return g40_inherit_load_pending; }
+void vm_inherit_load_resolve(int slot) {
+    g40_inherit_load_pending = 0;
+    if (getenv("SIM_TRACE")) fprintf(stderr, "[vm] G40/0019 inherit load resolved slot=%d\n", slot);
+}
 
 static void do_goto(Ins *in, int push, int cond) {
     uint8_t raw[1024];
@@ -1086,7 +1103,7 @@ static void do_goto(Ins *in, int push, int cond) {
     }
     if (n < 3) return;
     int kind = raw[1];
-    char *rest = (char *)raw + 2;
+    char *rest = trim_ws((char *)raw + 2);
     if (kind == 2) {
         char *comma = strchr(rest, ',');
         char name[128];
@@ -1094,18 +1111,20 @@ static void do_goto(Ins *in, int push, int cond) {
         if (nl >= sizeof(name)) nl = sizeof(name) - 1;
         memcpy(name, rest, nl);
         name[nl] = 0;
-        if (strcmp(name, "effect") == 0 && comma) {
+        char *clean = trim_ws(name);
+        if (strcmp(clean, "effect") == 0 && comma) {
             char msg[160];
-            snprintf(msg, sizeof(msg), "FX: %s", comma + 1);
+            snprintf(msg, sizeof(msg), "FX: %s", trim_ws(comma + 1));
             info(msg);
         }
         if (push) stack_push();
-        Script *sc = load_script(name);
+        Script *sc = load_script(clean);
         if (sc) {
             g_cur = sc;
             g_ip = 0;
             if (comma && comma[1]) {
-                int li = find_label(sc, comma + 1);
+                char *lab = trim_ws(comma + 1);
+                int li = find_label(sc, lab);
                 if (li >= 0) g_ip = li;
             }
         }
@@ -2933,7 +2952,7 @@ int vm_next(Event *ev) {
                 if (cond_eval(raw, n)) {
                     if (n >= 8) {
                         int kind = raw[7];
-                        const char *target = (const char *)raw + 8;
+                        char *target = trim_ws((char *)raw + 8);
                         if (kind == 1) {
                             int idx = find_label(g_cur, target);
                             if (idx >= 0) g_ip = idx;
@@ -3228,6 +3247,16 @@ int vm_next(Event *ev) {
                 if (getenv("SIM_TRACE")) fprintf(stderr, "[vm] G40/0018 inherit save chooser\n");
                 ev->type = EV_INHERIT;
                 g_text_carry = 0; g_carry_read = 0;
+                return 1;
+            } else if (in->op == 0x0019) {
+                /* 前作引き継ぎデータ読み込み (INHERITLOAD): opens the
+                   previous-game inheritdata.NNN chooser.  Blocking; main.c
+                   resolves it and copies $glo/$map from the chosen file. */
+                g40_inherit_load_pending = 1;
+                if (getenv("SIM_TRACE")) fprintf(stderr, "[vm] G40/0019 inherit load chooser\n");
+                ev->type = EV_INHERIT_LOAD;
+                g_text_carry = 0; g_carry_read = 0;
+                ev->speaker[0] = ev->text[0] = ev->voice[0] = 0;
                 return 1;
             } else if (in->op == 0x0028) {
                 /* toggle object 0x200101 (exe 0x42b7b1 -> 0x420350) */
