@@ -88,6 +88,8 @@ int  vm_cg_percent(void);
 int  vm_cg_seen_total(int *seen, int *total);
 int  vm_rnd_val(void);
 int  vm_gallery_active(void);
+int  vm_charaview_active(void);
+void vm_charaview_close(void);
 int  vm_replay_active(void); /* HSCENE scene replaying from EXTRA gallery */
 int  vm_gallery_count(void);
 int  vm_gallery_item(int i, int *type, int *x1, int *y1, int *x2, int *y2,
@@ -120,6 +122,7 @@ void vm_menu_restore_fallback(void);
 int  vm_official_restore(const unsigned char *buf, uint32_t len, char *bgm, size_t bgmsz);
 int  vm_official_fill(unsigned char *buf, uint32_t len, const char *bgm);
 int  vm_cp932_to_utf8(const unsigned char *src, int n, char *dst, size_t dsz);
+int  vm_get_macro_text(const char *name, char *out, size_t outsz);
 int  vm_utf8_to_cp932(const char *src, char *dst, size_t dsz);
 
 

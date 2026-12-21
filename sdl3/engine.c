@@ -331,6 +331,7 @@ static GalItem g_gal_items[256];
 static int g_gal_n;
 static char g_gal_assets[4][64];
 static int g_gal_active;
+static int g_charaview_active; /* G40/003e: EXTRA character viewer (CHARAVIEW) open */
 static int g_gal_yield;      /* set by G40/0x3c; G10 GOTO yields one frame */
 static char g_gal_nav[64];
 static char g_gal_scene[64];   /* pending type-0x14 HS scene replay name */
@@ -1473,6 +1474,7 @@ int vm_set_entry(const char *name) {
     g_gal_scene[0] = 0;
     g_replay_active = 0;
     g_replay_base_sp = 0;
+    g_charaview_active = 0;
     anim_clear();
     vm_menu_clear();
     g_glow_cb = 0;
@@ -1578,6 +1580,8 @@ int vm_cg_seen_total(int *seen, int *total) {
 }
 int vm_rnd_val(void) { return g_rnd_val[0]; }
 int vm_gallery_active(void) { return g_gal_active; }
+int vm_charaview_active(void) { return g_charaview_active; }
+void vm_charaview_close(void) { g_charaview_active = 0; }
 int vm_replay_active(void) { return g_replay_active; }
 int vm_gallery_count(void) { return g_gal_n; }
 int vm_gallery_item(int i, int *type, int *x1, int *y1, int *x2, int *y2,
@@ -2852,6 +2856,7 @@ int vm_next(Event *ev) {
                 g_gal_active = 1;
                 g_gal_yield = 1;       /* G10 GOTO at loop end yields one frame */
                 g_replay_active = 0;
+                g_charaview_active = 0;
             } else if (in->op == 0x0046 && n >= 10) {
                 if (g_gal_n < (int)(sizeof(g_gal_items) / sizeof(g_gal_items[0]))) {
                     GalItem *g = &g_gal_items[g_gal_n];
@@ -2894,13 +2899,17 @@ int vm_next(Event *ev) {
                     g_gal_n++;
                 }
             } else if (in->op == 0x003e) {
+                /* chara viewer open (view script label CHARA01, exe 0x443810):
+                   clears gallery state and opens the CHARAVIEW modal screen
+                   driven by the game's _charaview macro. */
                 g_gal_active = 0;
                 g_gal_yield = 0;
                 g_gal_n = 0;
                 g_gal_nav[0] = 0;
                 g_gal_scene[0] = 0;
                 g_replay_active = 0;
-                if (getenv("SIM_TRACE")) fprintf(stderr, "[gallery] close\n");
+                g_charaview_active = 1;
+                if (getenv("SIM_TRACE")) fprintf(stderr, "[charaview] open\n");
             } else if (in->op == 0x0018) {
                 /* 引き継ぎ用セーブ画面 (INHERITSAVE sys_inherit_save_*):
                    exe 0x43b150 opens the carry-over save chooser. */
@@ -3159,6 +3168,33 @@ int vm_cp932_to_utf8(const unsigned char *src, int n, char *dst, size_t dsz) {
     *outp = 0;
     if (own) iconv_close(cd);
     return 1;
+}
+
+/* Read a text-macro entry (e.g. _charaview) from srp.pac as UTF-8 lines.
+   Macro entries are a sequence of u16-length-prefixed CP932 lines. */
+int vm_get_macro_text(const char *name, char *out, size_t outsz) {
+    if (!out || outsz == 0) return 0;
+    out[0] = 0;
+    int ei = find_ent(name);
+    if (ei < 0) return 0;
+    const uint8_t *raw = g_pac + g_ents[ei].off;
+    uint32_t size = g_ents[ei].size, p = 0;
+    size_t o = 0;
+    while (p + 2 <= size) {
+        uint16_t ln = rd16(raw + p);
+        if (ln == 0 || p + 2u + ln > size) break;
+        char line[2048];
+        int n = ln < (uint16_t)(sizeof(line) - 1) ? ln : (int)(sizeof(line) - 1);
+        if (!vm_cp932_to_utf8(raw + p + 2, n, line, sizeof(line))) break;
+        size_t ll = strlen(line);
+        if (o + ll + 2 >= outsz) break;
+        memcpy(out + o, line, ll);
+        o += ll;
+        out[o++] = '\n';
+        out[o] = 0;
+        p += 2u + ln;
+    }
+    return o > 0;
 }
 
 int vm_utf8_to_cp932(const char *src, char *dst, size_t dsz) {

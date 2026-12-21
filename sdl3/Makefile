@@ -2,7 +2,7 @@ CC = gcc
 CFLAGS = -O2 -Wall -Wextra $(shell pkg-config --cflags sdl3 vorbisfile) -I/usr/include/SDL3_ttf
 LDFLAGS = $(shell pkg-config --libs sdl3 vorbisfile) -lSDL3_ttf -lm
 SRC = main.c engine.c grpimg.c ui_assets.c cfg.c audio.c debug.c
-HDR = engine.h ui_assets.h cfg.h audio.h debug.h
+HDR = engine.h ui_assets.h cfg.h audio.h debug.h charaview.inc
 
 all: lune lune-debug
 

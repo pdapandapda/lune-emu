@@ -19,6 +19,7 @@
 #define WIN_H 720
 
 static TTF_Font *g_font;
+static char g_font_path[512]; /* picked CJK font file, reused by charaview */
 static int g_set_window_stat = 0, g_set_window_base_draw = 1;
 static TTF_Font *g_font_small;
 static TTF_Font *g_font_choice;
@@ -574,6 +575,7 @@ static int load_fonts(void) {
         if (g_font) { picked = paths[i]; break; }
     }
     if (!g_font) return 0;
+    snprintf(g_font_path, sizeof(g_font_path), "%s", picked ? picked : "");
     g_font_small = TTF_OpenFont(picked, (float)rubi);
     if (!g_font_small) g_font_small = g_font;
     g_font_choice = TTF_OpenFont(picked, (float)cfs * 0.92f);
@@ -4140,6 +4142,8 @@ static void asset_size_cb(const char *name, int *w, int *h) {
     }
 }
 
+#include "charaview.inc"
+
 int main(int argc, char **argv) {
     const char *pac = argc > 1 ? argv[1] : "srp.pac";
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -4217,10 +4221,12 @@ int main(int argc, char **argv) {
                 SDL_PushEvent(&qe);
             }
         }
+        charaview_open_sync();
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                 e.type == SDL_EVENT_MOUSE_BUTTON_UP || e.type == SDL_EVENT_MOUSE_WHEEL)
                 event_to_logical(&e);
+            if (!g_confirm_kind && (vm_charaview_active() || g_cv_open)) { charaview_event(&e); continue; }
             switch (e.type) {
             case SDL_EVENT_KEY_DOWN:
                 dbg_input("KEY   %-10s DOWN%s", SDL_GetKeyName(e.key.key), e.key.repeat ? " (rep)" : "");
@@ -5072,6 +5078,8 @@ int main(int argc, char **argv) {
         if (g_sys_open) draw_system_screen();
         if (g_log_open) draw_backlog();
         if (g_sl_open) slot_ui_draw();
+        charaview_open_sync();
+        if (vm_charaview_active() || g_cv_open) draw_charaview();
         if (g_confirm_kind) draw_confirm_dialog();
         if (getenv("SIM_HUD")) {
         char hud[160];
