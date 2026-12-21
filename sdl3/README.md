@@ -2,43 +2,54 @@
 
 C 语言实现，引擎解释器在 `engine.c`，SDL3 + SDL3_ttf 界面在 `main.c`。
 
+> 本文按版本时间顺序记录实现过程与验证日志，**最新状态以文末 v3.41 及根目录 [README.md](../README.md) 为准**。
+
+## 当前状态（v3.41）
+
+- 旧作《冥刻学園受胎偏》与 2018 新作《ようこそスケベエルフの森へ》《巨乳エルフ母娘催眠》主流程、EXTRA、存读档均已验证。
+- 三作脚本并集 **91** 个 opcode 全部完整实现，完整功能表见根目录 `README.md`。
+- 官方 42,631 字节槽位存档、24-bit BMP 缩略图与 2,063,470 字节系统档 `savedata.000` 双向互通；全屏/分辨率同步写入 `savedata.000` 的 `0x100..0x102`。
+- 余下章节为历史版本记录，早期“尚未实现”仅代表当时进度。
+
 ## 编译
 
 ```bash
 cd sdl3
-make
+make               # 生成 lune 与 lune-debug
+sudo make install  # 安装到 /usr/local/bin
 ```
 
-依赖：SDL3（pkg-config sdl3）、SDL3_ttf、gcc、iconv（glibc 自带）、Noto Sans CJK 字体。
+依赖：SDL3（`pkg-config sdl3`）、SDL3_ttf、libvorbisfile、gcc、iconv（glibc 自带）、Noto Sans CJK 字体。
 
 ## 运行
 
 ```bash
 P=/path/to/game/srp.pac
-./lune "$P"                 # 默认入口 90_00_n0
+./lune "$P"                 # 默认入口
 ./lune "$P" N0_0030_011     # 指定脚本入口
+./lune "$P" 00_01           # 2018 新作入口
 ```
 
 ## 操作
 
-- SPACE / ENTER / 鼠标点击：推进对白
-- 上下键 / 鼠标悬停 + 点击 / 回车：选择选项
-- A 键：切换自动播放（文字 1.1 秒自动翻页，选项 0.7 秒自动选第一个）
-- ESC：退出
+- `SPACE` / `ENTER` / 鼠标左键：推进对白；逐字显示中点击跳过
+- 方向键 / 鼠标悬停 + 点击 / 回车：选择选项与菜单项
+- `A` 键：切换自动播放
+- `L` 键：打开 Backlog
+- `ESC` / 鼠标右键：关闭界面或返回
 
-## 环境变量
+## 常用环境变量
 
-- `SIM_AUTO=1`：启动即为自动模式
-- `SIM_SHOT=/tmp/out.bmp`：绘制 2.5 秒后保存一帧并退出
-- `SIM_SHOT_DELAY=10000`：修改截图延迟（毫秒）
-- `SIM_TRACE=1`：stderr 输出 VM 指令流
-- `SIM_DEBUG=1`：stderr 输出选项解析信息
+| 变量 | 作用 |
+|---|---|
+| `SIM_AUTO=1` | 启动即为自动模式 |
+| `SIM_SHOT=/tmp/out.bmp` | 延时保存一帧并退出 |
+| `SIM_SHOT_DELAY=10000` | 截图延迟（毫秒） |
+| `SIM_TRACE=1` | stderr 输出 VM / 音频 / 图形追踪 |
+| `SIM_DEBUG=1` | 启用调试日志 |
+| `SIM_SAVE_DIR=dir` | 指定存档目录 |
 
-## 当前功能
-
-已实现：pac 读取、srp 指令解码（半字节交换 + CP932→UTF-8）、标签/跳转/调用/返回/条件跳转、选项、对白（角色名 + 语音编号）、TITLE/BGM/SE/VOICE/FX 提示条、对话框与选项渲染。
-
-尚未实现：G20/G30/G40/G50 数值与演出指令的实际执行、背景/立绘/特效图像加载（grp/tga）、音频播放。
+完整测试钩子（`SIM_SKIP`、`SIM_CHOICES`、`SIM_LOAD_SLOT`、`SIM_SYS_CLICK` 等）见各版本记录。
 
 ## 资产驱动 UI (v0.2)
 
