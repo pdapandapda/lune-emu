@@ -21,7 +21,7 @@
 - **C 引擎解释器 + SDL3 前端**：源码位于 `sdl3/`；`engine.c` 解释 VM，`main.c` 负责渲染、输入与存档界面。
 - **构建产物**：`sdl3/lune`（发布版）与 `sdl3/lune-debug`（带后台日志的调试版），支持 `sudo make install` 安装到 `/usr/local/bin`。
 - **存档互通**：42,631 字节槽位存档、24-bit BMP 缩略图及 2,063,470 字节系统档 `savedata.000` 均可与官方 exe 双向读写。
-- **当前状态**：旧作（2016 引擎）主流程、教程、地图、道具、战斗、EXTRA、存读档，以及 2018 新作开场与主要流程均已验证；三作脚本中实际出现的 **91** 个 opcode 已全部完整实现，详见下方全表。第四作《冥刻學園胎動編》新增 `G20/000c`（长 CG 卷动/缩放动画层）、`G20/006b`（角色图层动画层）、`G20/012c`（MPEG 影片播放）、`G20/0262`（10 槽抖动/补间系统）与 `G40/0019`（前作继承读取）：`G20/000c`、`G20/006b`、`G40/0019` 已实现，`G20/012c` 与 `G20/0262` 已定位但尚未实现。
+- **当前状态**：旧作（2016 引擎）主流程、教程、地图、道具、战斗、EXTRA、存读档，以及 2018 新作开场与主要流程均已验证；三作脚本中实际出现的 **91** 个 opcode 已全部完整实现，详见下方全表。第四作《冥刻學園胎動編》新增 `G20/000c`（长 CG 卷动/缩放动画层）、`G20/006b`（角色图层动画层）、`G20/012c`（MPEG 影片播放）、`G20/0262`（10 槽图层抖动/补间系统）与 `G40/0019`（前作继承读取），以上均已实现。
 - **界面还原**：轮盘、画廊、CHARACTER VIEWER、MUSIC GALLERY、STORY FLOW、SYSTEM 设置、确认对话框、开头名字输入（`名前の入力`）、已读文本变色、全裸模式、文本速度/语音等待等均已接入；`＄α`～`＄ε` 按当前玩家名（`PLAYER_NAME01..05`）动态替换。
 - **资源 patch 覆盖**：游戏目录下 `patch/` 中的同名文件优先于原文件生效（脚本归档 `srp_2..srp_10` 按序叠加覆盖同名脚本，图形/音频 `*.pac` 同名替换），`patch/` 为空或无对应文件时保持原版资源不变。`extract_evb.py` 可从 Enigma Virtual Box 打包的汉化 exe 提取内嵌文件到 `patch/`。
 
@@ -33,7 +33,7 @@ make               # 生成 lune 与 lune-debug
 sudo make install  # 安装到 /usr/local/bin（lune 与 lune-debug）
 ```
 
-依赖：`gcc`、`pkg-config`、SDL3、SDL3_ttf、libvorbisfile、glibc `iconv`、Noto Sans CJK 字体。
+依赖：`gcc`、`pkg-config`、SDL3、SDL3_ttf、libvorbisfile、libavformat/libavcodec/libswscale/libswresample/libavutil（影片播放）、glibc `iconv`、Noto Sans CJK 字体。
 
 ## 运行
 
@@ -52,6 +52,7 @@ cd sdl3
 | `SIM_SHOT=out.bmp` | 延时保存一帧并退出 |
 | `SIM_SAVE_DIR=dir` | 指定存档目录 |
 | `SIM_PREV_SAVE_DIR=dir` | 指定前作存档目录（`冥刻學園胎動編` 读取前作 `inheritdata.NNN` 时使用） |
+| `SIM_MOVIE_SKIP=1` | 跳过 `G20/012c` 影片播放（`SIM_SKIP` 也会自动跳过） |
 | `SIM_DEBUG=1` | 启用调试日志 |
 
 游戏目录下的 `patch/` 是可选的资源覆盖目录：运行时优先读取 `patch/<同名文件>`，不存在则回退游戏目录原文件。脚本归档会按 `srp.pac`、`srp_2.pac` … `srp_10.pac` 顺序叠加（后者同名脚本覆盖前者），图形/音频 pac 也优先取 `patch/` 同名文件。汉化 exe 内嵌的 `srp_2.pac` 可用下列脚本提取：
@@ -237,8 +238,8 @@ python3 extract_evb.py /path/to/汉化版.exe   # 默认输出到 exe 同目录 
 | `G20/000c` | 动画 CG / 背景层：`u16 mode, u8 variant, i16 x1,y1,x2,y2, u16 s1,s2,s3,s4, u16 dur` + 资源名（+21）；支持 `fm_*` 多层与普通 bg，按 `left=640+x-cw*sx/2, top=y+ch*(1-sy)/2` 定位并在 `dur` 内插值，用于 1280×1380 长 CG 上下卷动或背景平移缩放（官方 handler `0x4292bb`） | 已实现（`main.c` 绘制、`engine.c` 状态；BG 切换时清除） |
 | `G20/006b` | 角色图层动画变体：`u16 mode, u8 kind, u16 pad, i16 x1,y1,x2,y2, u16 s1..s4, u16 dur` + `charafilemacro` 资源名（+23），样式同 `000c`；用于 `0015_N4_0160_013` 的 `fm_C01a_...` 图层（官方 handler `0x42a06e`） | 已实现（按 `charafilemacro` 图层解析绘制） |
 | `G40/0019` | 前作通关继承数据选择/读取 `inheritdata.%03d`（详见下节） | 已实现 |
-| `G20/012c` | 影片播放：`u8? + u16? + 文件名`（如 `movie01.mpg`~`movie04.mpg`，gamedir `movie/`，1280×720@60fps）；官方调 `0x458cc0` | 已定位，尚未实现（当前无操作，不阻塞脚本） |
-| `G20/0262` | 10 槽时间轴/抖动系统：`u8 slot + 6×u16` 初始化 `this+0x2a8d6a+slot*0x30`（官方 `0x45a9b0/0x45aaf0/0x45ab30`），每帧更新两个浮点偏移；用于 `0314_K1_0222_040` 的 H 场景角色抖动 | 已定位，尚未实现（当前无操作） |
+| `G20/012c` | 影片播放：`u8 flag + u16 arg + 文件名`（`movie/movie01.mpg`~`movie04.mpg`，1280×720 MPEG-1 + MP3，平均 30fps）；libavformat/libavcodec 解码、libswscale 转 RGBA、libswresample 转 44.1k 立体声 S16 并送入 SDL 音频流；时间戳归一化，全屏阻塞播放至结束（ESC/回车/空格/点击可跳过；`SIM_MOVIE_SKIP`/`SIM_SKIP` 自动跳过），结束后继续脚本 | 已实现（`movie.c` + `main.c` `movie_play_modal`，官方 0x42b17f→0x458cc0） |
+| `G20/0262` | 10 槽图层抖动/补间：`u8 slot + u16 xs,ys,xe,ye,dur,count + u8 mode6`（官方 `0x42b580`→`0x45a9b0/0x45aaf0/0x45ab50`，步长 0x31）；三段相位 4×dur ms 输出 x/y 浮点偏移（300ms 上升 + 600ms 回落 + 300ms 收尾），叠加到对应角色/动画层绘制坐标；`0314_K1_0222_040` 的 `(0,30)→(0,0)` 300ms 抖动 | 已实现（`engine.c` `g_shake[10]` + `main.c` `shake_tick/shake_eval`） |
 
 ### 未计入 91 项统计的兼容指令
 
@@ -291,6 +292,7 @@ pe_util.py vm.py ...   逆向辅助脚本（exe 地址映射、VM 试验、资�
 - 开头名字输入：按原版 `名前の入力` 弹窗还原（氏/名等字段、決定/デフォルト、全角 5 文字校验），自定义名字写入 `savedata.000` 并在 `＄α`/`＄β` 等对话占位符中生效；官方 exe 可读取同一玩家名表。
 - 胎動編继承读取：`G40/0019` 读取测试前作继承档 `inheritdata.001`（`$glo[7]=2,$glo[8]=1`）后跳过「开始游戏时不读取存档」直接进入 OP1；无继承文件时正常弹出回退提示。另修复 `G10/0001/0002/0004` 目标脚本名未去前导空格导致 ` 90_03_root_black` / ` 90_04root_white` 报 `script not found` 并直接 END 的问题。
 - 胎動編长 CG 压扁修复：`G20/000c` 实现后，`0102_K0_0020_010` 的 1280×1380 CG `fm_107_0003` 按 1:1 显示并在 `-660→-400→0` 间上下卷动（2000ms/1000ms）；不再把 1380 高画布压缩到 720 高。`G20/006b` 在 `0015_N4_0160_013[60]/[63]` 正确解析 `fm_C01a_...` 角色图层。
+- 胎動編影片与抖动：`G20/012c` 实测 `movie04.mpg` 全屏播放 4.00s/121 帧后正常继续 `0902_W0_0020_010` 对白（`movie01.mpg` 音频解码 1,547,381 帧=35.09s）；`G20/0262` 在 `0314_K1_0222_040[17]` 解析为 `xs=0,ys=30,xe=0,ye=0,dur=300,count=1,mode=0`，抖动偏移叠加到 `006e` 角色动画层。
 - 旧作教程（地图 HUD、精力槽补间、道具使用）、EXTRA 画廊、状态/侵蚀度界面、标题与结局流程均经实机/录像对照验证。
 - 2018 作《ようこそスケベエルフの森へ》开场与主要流程、STORY FLOW 节点解锁/重播验证通过。
 - 2018 作《巨乳エルフ母娘催眠》按攻略走通全部 6 个结局，保留存档位于 `saves/jv_saimin/`；最终 CG 1632/1632、HSC 80/80、EXTRA 100%。

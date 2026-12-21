@@ -5,6 +5,7 @@
 #include "cfg.h"
 #include "patch.h"
 #include "audio.h"
+#include "movie.h"
 #include "debug.h"
 #include "official_tmpl.inc"
 #include "sysdata_tmpl.inc"
@@ -19,6 +20,8 @@
 
 static void sysdata_sync_display(void);
 static void sysdata_apply_display(void);
+static float shake_x(int i);
+static float shake_y(int i);
 
 #define WIN_W 1280
 #define WIN_H 720
@@ -2515,8 +2518,8 @@ static void draw_cgl_image(const char *name, float x, float y, float sx, float s
         if (!first || !first->tex) return;
         float cw = first->cw > 0 ? (float)first->cw : 1280.0f;
         float ch = first->ch > 0 ? (float)first->ch : 720.0f;
-        float left = midx + x - cw * sx / 2.0f;
-        float top = y + ch * (1.0f - sy) / 2.0f;
+        float left = midx + x - cw * sx / 2.0f + shake_x(0);
+        float top = y + ch * (1.0f - sy) / 2.0f + shake_y(0);
         for (int i = 0; i < nl; i++) {
             UiTex *lt = ui_tex_get(g_ren, layers[i], 0);
             if (!lt || !lt->tex) continue;
@@ -2529,8 +2532,8 @@ static void draw_cgl_image(const char *name, float x, float y, float sx, float s
         if (!t || !t->tex) return;
         float cw = t->cw > 0 ? (float)t->cw : (float)t->w;
         float ch = t->ch > 0 ? (float)t->ch : (float)t->h;
-        float left = midx + x - cw * sx / 2.0f;
-        float top = y + ch * (1.0f - sy) / 2.0f;
+        float left = midx + x - cw * sx / 2.0f + shake_x(0);
+        float top = y + ch * (1.0f - sy) / 2.0f + shake_y(0);
         SDL_SetTextureBlendMode(t->tex, SDL_BLENDMODE_BLEND);
         ui_draw_scaled(t, left + (float)t->px * sx, top + (float)t->pt * sy,
                        (float)t->w * sx, (float)t->h * sy);
@@ -4259,7 +4262,7 @@ static int ext_twb_allowed(const Event *ev, int have) {
     if (g_sl_open || g_sys_open || g_log_open || g_text_hidden) return 0;
     if (title_menu_state(ev, have)) return 0;
     if (extra_ui_active()) return 0;
-    if (ev->type == EV_END || ev->type == EV_STATUS || ev->type == EV_NAME || ev->type == EV_INHERIT_LOAD) return 0;
+    if (ev->type == EV_END || ev->type == EV_STATUS || ev->type == EV_NAME || ev->type == EV_INHERIT_LOAD || ev->type == EV_MOVIE) return 0;
     return 1;
 }
 
@@ -4666,6 +4669,183 @@ static void inject_pump(Uint64 now) {
             break;
         }
     }
+}
+
+/* ---- G20/0262 shake slot runtime (10 layers) ---------------------------
+   Exe 0x45a9b0/0x45aaf0/0x45ab50: each slot plays a 4*dur ms bounce.
+   With mode6==0 (all script uses), phases are:
+     0..dur        out = (curX,curY) * t          cur = start (A,B)
+     dur..3*dur    out = (f13,f17)*t + (A,B)     (cur = -/+ span)
+     3*dur..4*dur  out = (f15,f19)*t + (C,D)     (cur = +/- span, halved if count==1)
+   f13/f15 = ±(|A|+|C|), f17/f19 = ±(|B|+|D|). */
+typedef struct { unsigned serial; Uint64 t0; float ox, oy; int active; } ShakeRt;
+static ShakeRt g_shake_rt[10];
+
+static int ispan_abs(int v) { return v < 0 ? -v : v; }
+static void shake_eval(const ShakeRt *rt, int xs, int xe, int ys, int ye,
+                       int dur, int count, int mode6, double el, float *ox, float *oy) {
+    *ox = *oy = 0.0f;
+    if (dur <= 0 || mode6 != 0) return;
+    int f13 = 0, f15 = 0, f17 = 0, f19 = 0;
+    if (xs < xe) { f13 = ispan_abs(xs) + ispan_abs(xe); f15 = -f13; }
+    else if (xs > xe) { f15 = ispan_abs(xs) + ispan_abs(xe); f13 = -f15; }
+    if (ys < ye) { f17 = ispan_abs(ys) + ispan_abs(ye); f19 = -f17; }
+    else if (ys > ye) { f19 = ispan_abs(ys) + ispan_abs(ye); f17 = -f19; }
+    double d = (double)dur;
+    if (el < d) {
+        double t = el / d;
+        *ox = (float)(xs * t);
+        *oy = (float)(ys * t);
+    } else if (el < 3.0 * d) {
+        double t = (el - d) / (2.0 * d);
+        *ox = (float)(f13 * t + xs);
+        *oy = (float)(f17 * t + ys);
+    } else if (el < 4.0 * d) {
+        double t = (el - 3.0 * d) / d;
+        int cx = f15, cy = f19;
+        if (count == 1) { cx /= 2; cy /= 2; }
+        *ox = (float)(cx * t + xe);
+        *oy = (float)(cy * t + ye);
+    }
+    (void)rt;
+}
+
+static void shake_tick(Uint64 now) {
+    for (int i = 0; i < 10; i++) {
+        int active = 0, xs = 0, xe = 0, ys = 0, ye = 0, dur = 0, count = 0, mode6 = 0;
+        unsigned ser = 0;
+        int on = vm_shake_slot_get(i, &active, &xs, &xe, &ys, &ye, &dur, &count, &mode6, &ser);
+        ShakeRt *rt = &g_shake_rt[i];
+        if (!on || !active) { rt->active = 0; rt->ox = rt->oy = 0; rt->serial = ser; continue; }
+        if (rt->serial != ser || !rt->active) {
+            rt->serial = ser; rt->active = 1;
+            rt->t0 = now;
+        }
+        double el = (double)(now - rt->t0) / 1000.0;
+        if (el >= 4.0 * (double)dur) {
+            rt->active = 0; rt->ox = rt->oy = 0;
+            continue;
+        }
+        shake_eval(rt, xs, xe, ys, ye, dur, count, mode6, el, &rt->ox, &rt->oy);
+    }
+}
+static float shake_x(int i) { return (i >= 0 && i < 10) ? g_shake_rt[i].ox : 0.0f; }
+static float shake_y(int i) { return (i >= 0 && i < 10) ? g_shake_rt[i].oy : 0.0f; }
+
+/* ---- G20/012c blocking movie playback (libav decode) ------------------- */
+static void movie_play_modal(const char *name) {
+    if (!name || !*name) return;
+    if (getenv("SIM_MOVIE_SKIP") || getenv("SIM_SKIP") || getenv("SIM_FAST_SKIP")) {
+        if (getenv("SIM_TRACE")) fprintf(stderr, "[movie] skip %s (SIM_SKIP)\n", name);
+        return;
+    }
+    char path[1400];
+    snprintf(path, sizeof(path), "%smovie/%s", g_pac_dir, name);
+    FILE *tf = fopen(path, "rb");
+    if (!tf) {
+        snprintf(path, sizeof(path), "%s%s", g_pac_dir, name);
+        tf = fopen(path, "rb");
+    }
+    if (!tf) {
+        fprintf(stderr, "[movie] not found: %s\n", name);
+        return;
+    }
+    fclose(tf);
+    char err[256];
+    Movie *mv = movie_open(path, err, sizeof(err));
+    if (!mv) {
+        fprintf(stderr, "[movie] open failed %s: %s\n", path, err);
+        return;
+    }
+    int w = movie_width(mv), h = movie_height(mv);
+    int aframes = movie_audio_prepare(mv);
+    int pcm_total = 0;
+    const int16_t *pcm = movie_audio_data(mv, &pcm_total);
+    (void)aframes;
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[movie] play %s (%dx%d, audio=%d frames, dur=%.2fs)\n",
+                path, w, h, pcm_total, movie_duration(mv));
+    SDL_Texture *tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_RGBA32,
+                                         SDL_TEXTUREACCESS_STREAMING, w, h);
+    if (!tex) { movie_close(mv); return; }
+    const char *shot_after_s = getenv("SIM_MOVIE_AT");
+    long shot_at = shot_after_s ? atol(shot_after_s) : -1;
+    const char *shot_path = getenv("SIM_MOVIE_SHOT");
+    audio_movie_clear();
+    Uint64 t0 = SDL_GetTicks();
+    int pushed = 0, eof = 0, have_frame = 0, drawn_once = 0, skipped = 0;
+    double fpts = 0.0, last_pts = 0.0;
+    int frames_shown = 0;
+    for (;;) {
+        Uint64 now = SDL_GetTicks();
+        double el = (double)(now - t0) / 1000.0;
+        inject_pump(now);
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_EVENT_QUIT) { SDL_PushEvent(&e); skipped = 1; break; }
+            if (e.type == SDL_EVENT_KEY_DOWN &&
+                (e.key.key == SDLK_ESCAPE || e.key.key == SDLK_RETURN ||
+                 e.key.key == SDLK_SPACE || e.key.key == SDLK_KP_ENTER)) { skipped = 1; break; }
+            if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) { skipped = 1; break; }
+        }
+        if (skipped) break;
+        if (shot_at >= 0 && now - t0 >= (Uint64)shot_at) {
+            if (shot_path && *shot_path) {
+                SDL_Surface *ss = SDL_RenderReadPixels(g_ren, NULL);
+                if (ss) {
+                    SDL_Surface *rgb = SDL_ConvertSurface(ss, SDL_PIXELFORMAT_RGB24);
+                    SDL_SaveBMP(rgb ? rgb : ss, shot_path);
+                    if (rgb) SDL_DestroySurface(rgb);
+                    SDL_DestroySurface(ss);
+                }
+            }
+            break;
+        }
+        /* audio pushed ~150ms ahead of playback clock */
+        if (pcm && pcm_total > 0) {
+            int want = (int)((el + 0.15) * 44100.0);
+            if (want > pcm_total) want = pcm_total;
+            while (pushed < want) {
+                int n = want - pushed;
+                if (n > 2048) n = 2048;
+                audio_movie_push(pcm + (size_t)pushed * 2u, n);
+                pushed += n;
+            }
+        }
+        int drew = 0;
+        for (;;) {
+            if (!have_frame) {
+                if (eof) break;
+                int r = movie_video_next(mv, &fpts);
+                if (r > 0) have_frame = 1;
+                else { eof = 1; break; }
+            }
+            if (el + 0.002 >= fpts || !drawn_once) {
+                SDL_UpdateTexture(tex, NULL, movie_video_rgba(mv), w * 4);
+                have_frame = 0; drawn_once = 1; drew = 1;
+                last_pts = fpts; frames_shown++;
+            } else break;
+        }
+        if (drew || frames_shown == 0) {
+            if (frames_shown > 0) {
+                SDL_SetRenderTarget(g_ren, NULL);
+                SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255);
+                SDL_RenderClear(g_ren);
+                SDL_FRect dst = { 0, 0, (float)WIN_W, (float)WIN_H };
+                SDL_RenderTexture(g_ren, tex, NULL, &dst);
+                SDL_RenderPresent(g_ren);
+            }
+        }
+        if (eof && !have_frame && drawn_once && el >= last_pts) break;
+        if (eof && !drawn_once) break;
+        SDL_Delay(2);
+    }
+    if (skipped) audio_movie_clear();
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[movie] done %s shown=%d skipped=%d elapsed=%.2fs\n",
+                name, frames_shown, skipped, (double)(SDL_GetTicks() - t0) / 1000.0);
+    SDL_DestroyTexture(tex);
+    movie_close(mv);
 }
 
 /* G40/0x3c provisional EXTRAs gallery page renderer (view script):
@@ -5432,6 +5612,11 @@ int main(int argc, char **argv) {
         }
         g_ui_ev = &ev; g_ui_have = have;
         ui_tex_frame_tick();
+        shake_tick(SDL_GetTicks());
+        if (have && ev.type == EV_MOVIE) {
+            movie_play_modal(ev.movie);
+            have = 0; sel = 0;
+        }
         if (have && ev.type == EV_NAME && !g_name_ui.open) {
             const char *sn = getenv("SIM_NAME");
             if (sn && *sn) name_ui_apply_sim(sn, ev.name_mode, &have);
@@ -6340,6 +6525,7 @@ int main(int argc, char **argv) {
                 int base_idx = (cn == 2) ? 1 : 0;
                 for (int ci = 0; ci < cn; ci++) {
                     char nm[64];
+                    float shx = shake_x(ci), shy = shake_y(ci);
                     float vy = 0, csx = 1, csy = 1;
                     vm_char_get(ci, nm, sizeof(nm), &vy, &csx, &csy);
                     if (!nm[0] || nm[0] == '-') continue; /* empty slot placeholder */
@@ -6357,8 +6543,8 @@ int main(int argc, char **argv) {
                         float cw = 601.0f, chh = 2048.0f;
                         UiTex *first = ui_tex_get(g_ren, layers[0], 0);
                         if (first && first->tex) { cw = (float)first->cw; chh = (float)first->ch; }
-                        float left = slot_x - cw * sx / 2.0f;
-                        float top = vy + chh * (1.0f - sy) / 2.0f;
+                        float left = slot_x - cw * sx / 2.0f + shx;
+                        float top = vy + chh * (1.0f - sy) / 2.0f + shy;
                         for (int li = 0; li < nl; li++) {
                             UiTex *lt = ui_tex_get(g_ren, layers[li], 0);
                             if (!lt || !lt->tex) continue;
@@ -6373,8 +6559,8 @@ int main(int argc, char **argv) {
                     if (ct && ct->tex) {
                         float cw = ct->cw > 0 ? (float)ct->cw : (float)ct->w;
                         float chh = ct->ch > 0 ? (float)ct->ch : (float)ct->h;
-                        float left = slot_x - cw * sx / 2.0f;
-                        float top = vy + chh * (1.0f - sy) / 2.0f;
+                        float left = slot_x - cw * sx / 2.0f + shx;
+                        float top = vy + chh * (1.0f - sy) / 2.0f + shy;
                         ui_draw_scaled(ct, left + ct->px * sx, top + ct->pt * sy,
                                        ct->w * sx, ct->h * sy);
                     }
@@ -6386,6 +6572,7 @@ int main(int argc, char **argv) {
             int an = vm_anim_count();
             for (int ai = 0; ai < an; ai++) {
                 char anm[64];
+                float shx = shake_x(ai % 10), shy = shake_y(ai % 10);
                 float ax = 0, ay = 0, asx = 1.0f, asy = 1.0f;
                 if (!vm_anim_get(ai, anm, sizeof(anm), &ax, &ay, &asx, &asy)) continue;
                 if (asx <= 0.0001f) asx = 0.0001f;
@@ -6402,8 +6589,8 @@ int main(int argc, char **argv) {
                         float cw = 601.0f, chh = 2048.0f;
                         UiTex *first = ui_tex_get(g_ren, layers[0], 0);
                         if (first && first->tex) { cw = (float)first->cw; chh = (float)first->ch; }
-                        float left = midx + ax - cw * asx / 2.0f;
-                        float top = ay + chh * (1.0f - asy) / 2.0f;
+                        float left = midx + ax - cw * asx / 2.0f + shx;
+                        float top = ay + chh * (1.0f - asy) / 2.0f + shy;
                         for (int li = 0; li < nl; li++) {
                             UiTex *lt = ui_tex_get(g_ren, layers[li], 0);
                             if (!lt || !lt->tex) continue;
@@ -6416,8 +6603,8 @@ int main(int argc, char **argv) {
                     if (!t || !t->tex) continue;
                     float cw = t->cw > 0 ? (float)t->cw : (float)t->w;
                     float chh = t->ch > 0 ? (float)t->ch : (float)t->h;
-                    float left = midx + ax - cw * asx / 2.0f;
-                    float top = ay + chh * (1.0f - asy) / 2.0f;
+                    float left = midx + ax - cw * asx / 2.0f + shx;
+                    float top = ay + chh * (1.0f - asy) / 2.0f + shy;
                     ui_draw_scaled(t, left + t->px * asx, top + t->pt * asy,
                                    t->w * asx, t->h * asy);
                 }

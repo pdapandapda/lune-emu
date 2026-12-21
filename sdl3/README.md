@@ -1485,3 +1485,47 @@ EXTRA 属于全屏自定义 UI：EXTRA 菜单（脚本 `view` 的 EV_MENU）、C
     （脸/上胸，比例正常），不再压扁。
   - `0015_N4_0160_013[60]/[63]`：`[gfx] CG_ANIM(006b) fm_C01a_03_0_0_0_02 ... s=69`
     正常解析，无崩溃；`巨乳エルフ母娘催眠` 开场回归正常。
+
+## 胎動編 G20/012c 影片播放与 G20/0262 图层抖动实现 (v3.47)
+
+- **G20/012c 影片播放**（官方 `0x42b17f` → `0x458cc0`，引擎状态 `0xf200`）：
+  - 载荷：`u8 flag`、`u16 arg`、文件名（偏移 +3），脚本分别为
+    `movie01.mpg`（片头 34.8s）与 `movie02~04.mpg`（4.08s，共 34 处引用），
+    位于 `<game>/movie/`，1280×720 MPEG-1 视频 + 48kHz MP3 音频（平均 30fps，
+    MPEG-PS 起始 PTS 约 0.51s）。
+  - 新增 `sdl3/movie.c/.h`（libavformat/libavcodec/libswscale/libswresample）：
+    `movie_audio_prepare()` 第一遍解出全部音频并重采样为 44.1kHz 立体声 S16
+    （`swresample`），再 `av_seek_frame(0)` 重置；`movie_video_next()` 逐帧解码
+    经 `sws_scale` 转 RGBA，PTS 按首帧归一化（消除 0.5s 起始偏移）。
+  - `engine.c`：`G20/012c` 解析为 `EV_MOVIE`（`Event.movie/flag/arg`），阻塞式
+    返回；`audio.c` 增加 `audio_movie_push()/audio_movie_clear()` 直写 PCM 到
+    SDL 音频流（播放期间不泵游戏混音）。
+  - `main.c`：`movie_play_modal()` 以墙钟 + 视频 PTS 驱动全屏播放、音频按
+    `播放时刻+150ms` 预推；ESC/回车/空格/点击/关窗可跳过；`SIM_MOVIE_SKIP=1`
+    或 `SIM_SKIP` 直接跳过（自动化脚本不被 35s 片头拖住）。测试钩子
+    `SIM_MOVIE_AT=ms` + `SIM_MOVIE_SHOT=out.bmp` 可在指定时刻抓帧并提前结束。
+  - Makefile 链接 `libavformat libavcodec libswscale libswresample libavutil`。
+  - 实测：
+    - `0902_W0_0020_010`：`[gfx] MOVIE movie04.mpg` → `EV_MOVIE`；无跳过时
+      `[movie] done movie04.mpg shown=121 skipped=0 elapsed=4.00s`，随后继续
+      `WAIT 1000`/SE/对白「二条老师，请坚持……好好……休息！」；
+      `SIM_MOVIE_AT=1200` 截图 1280×720 紫色云层画面正常，无 UI 残留。
+    - `0001_N4_0080_010`：`movie01.mpg` 音频 1,547,381 帧（35.09s）解码成功，
+      播放 1.54s/29 帧后抓帧正常。
+    - `SIM_SKIP=1 SIM_NOWAIT=1` 下跳过影片继续脚本流程。
+- **G20/0262 10 槽图层抖动/补间**（官方 `0x42b580` → `0x45a9b0/0x45aaf0/0x45ab50`）：
+  - 载荷 13 字节：`u8 slot` + `u16 xs, ys, xe, ye, dur, count` + `u8 mode6`
+    （槽位 `this+0x2a8d6a+slot*0x31`；`0x45a9b0` 写入 +9/+b/+f/+11 起止、
+    +13/+15 与 +17/+19 的 ±(|start|+|end|) 摆幅、+1d dur、+5 count、+6 mode）。
+  - 运动模型（`mode6==0`，脚本唯一用法，`count==1`）：
+    - 0..dur：`out = (xs,ys) * t`
+    - dur..3dur：`cur = (f13,f17)`，`out = cur*t + (xs,ys)`
+    - 3dur..4dur：`cur = (f15,f19)`（count==1 时各 /2），`out = cur*t + (xe,ye)`
+    - 4dur 后自动失效归零；实际 `(xs,ys,xe,ye,dur,count)=(0,30,0,0,300,1)`
+      即 0→30px（300ms）→0（600ms）→15px（300ms）收尾。
+  - 官方消费：`0x418960` 按各层映射读取槽位抵消 `this+0x2a8f54/58`，并在
+    `0x418a20` 叠到层绘制坐标；本模拟器 `engine.c` 保存 `g_shake[10]` 与
+    `vm_shake_slot_get()`，`main.c` `shake_tick()` 每帧求值，偏移叠加到
+    `0x6e` 动画层（ai%10）、静态角色层（ci）与 `000c/006b` CG 层（slot 0）。
+  - 实测 `0314_K1_0222_040[17]`：`[gfx] SHAKE slot=0 xs=0 ys=30 xe=0 ye=0 dur=300 count=1 mode=0`，
+    后续 `[22]/[24]` 重触发正常；`006e` 角色动画层按偏移抖动。

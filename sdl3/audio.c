@@ -673,6 +673,17 @@ void audio_pump(void) {
     }
 }
 
+/* G20/012c movie audio: raw 44.1k stereo S16 frames are fed straight to
+   the device stream while the blocking movie player runs (the normal game
+   mixer is not pumped during playback). */
+void audio_movie_push(const int16_t *pcm, int frames) {
+    if (!g_stream || !pcm || frames <= 0) return;
+    SDL_PutAudioStreamData(g_stream, pcm, frames * 2 * (int)sizeof(int16_t));
+}
+void audio_movie_clear(void) {
+    if (g_stream) SDL_ClearAudioStream(g_stream);
+}
+
 /* ------------------------------------------------------------------ */
 /* init / shutdown                                                     */
 /* ------------------------------------------------------------------ */

@@ -98,6 +98,21 @@ static int g_cg_anim_s1, g_cg_anim_s2, g_cg_anim_s3, g_cg_anim_s4;
 static int g_cg_anim_dur;
 static int g_cg_anim_kind; /* 1 = filemacro CG (000c), 2 = charafilemacro (006b) */
 static unsigned g_cg_anim_serial;
+/* G20/012c movie pending (set in parse_gfx, emitted as EV_MOVIE from vm_next) */
+static int g_movie_pending;
+static char g_movie_name[96];
+static int g_movie_flag, g_movie_arg;
+/* G20/0262 10-slot shake/tween state (exe this+0x2a8d6a+slot*0x31) */
+typedef struct {
+    int active;
+    int xs, xe, ys, ye;
+    int dur;
+    int count;
+    int mode6;
+    unsigned serial;
+} ShakeSlot;
+static ShakeSlot g_shake[10];
+static unsigned g_shake_serial;
 static CharSlot g_chars[8];
 static int g_char_n;
 static int g_win_style = 1; /* G00/0x50 message window graphic sheet 1/2 */
@@ -1733,6 +1748,21 @@ int vm_cg_anim_get(char *name, size_t nsz, int *x1, int *y1, int *x2, int *y2,
     if (kind) *kind = g_cg_anim_kind;
     return 1;
 }
+int vm_shake_slot_get(int idx, int *active, int *xs, int *xe, int *ys, int *ye,
+                      int *dur, int *count, int *mode6, unsigned *serial) {
+    if (idx < 0 || idx >= 10) return 0;
+    ShakeSlot *s = &g_shake[idx];
+    if (active) *active = s->active;
+    if (xs) *xs = s->xs;
+    if (xe) *xe = s->xe;
+    if (ys) *ys = s->ys;
+    if (ye) *ye = s->ye;
+    if (dur) *dur = s->dur;
+    if (count) *count = s->count;
+    if (mode6) *mode6 = s->mode6;
+    if (serial) *serial = s->serial;
+    return s->active;
+}
 const char *vm_efx_name(void) { return g_efx_tag ? g_efx_name : ""; }
 int vm_efx_tag(void) { return g_efx_tag; }
 const char *vm_time_name(void) { return g_time_name; }
@@ -2066,6 +2096,10 @@ static void trace_desc(const Ins *in, char *out, size_t osz) {
             snprintf(out, osz, "clear chara list");
             return;
         }
+        if (in->op == 0x000c && n > 21) { trace_ascii(raw + 21, n - 21, out, osz); return; }
+        if (in->op == 0x006b && n > 23) { trace_ascii(raw + 23, n - 23, out, osz); return; }
+        if (in->op == 0x012c && n > 3) { trace_ascii(raw + 3, n - 3, out, osz); return; }
+        if (in->op == 0x0262) { snprintf(out, osz, "shake slot=%u", n ? raw[0] : 0); return; }
         if ((in->op == 0x0000 || in->op == 0x0002) && n > 2)
             trace_ascii(raw + 2, n - 2, out, osz);
         else if (in->op == 0x0008 && n > 12)
@@ -2173,6 +2207,39 @@ static void parse_gfx(Ins *in) {
                         g_cg_anim_name, g_cg_anim_x1, g_cg_anim_y1, g_cg_anim_x2,
                         g_cg_anim_y2, g_cg_anim_s1, g_cg_anim_s2, g_cg_anim_s3,
                         g_cg_anim_s4, g_cg_anim_dur);
+        }
+    } else if (in->op == 0x012c) {
+        /* movie playback: [u8 flag][u16 arg][file name at +3] (movie01.mpg).
+           Exe 0x42b17f -> 0x458cc0 opens an MPEG player and blocks in engine
+           mode 0xf200 until playback ends. */
+        if (n > 3) {
+            snprintf(g_movie_name, sizeof(g_movie_name), "%s", (char *)tmp + 3);
+            g_movie_flag = (int)(unsigned char)tmp[0];
+            g_movie_arg = (int)(tmp[1] | (tmp[2] << 8));
+            g_movie_pending = 1;
+            if (getenv("SIM_TRACE"))
+                fprintf(stderr, "[gfx] MOVIE %s flag=%d arg=%d\n",
+                        g_movie_name, g_movie_flag, g_movie_arg);
+        }
+    } else if (in->op == 0x0262) {
+        /* 10-slot shake/tween controller (exe 0x42b580 -> 0x45a9b0/0x45aaf0):
+           [u8 slot] + words xs,ys,xe,ye,dur,count + u8 mode6 at +12. */
+        if (n >= 13) {
+            int slot = (int)(unsigned char)tmp[0];
+            if (slot < 0 || slot >= 10) slot = 0;
+            ShakeSlot *sh = &g_shake[slot];
+            sh->active = 1;
+            sh->xs = (int16_t)(tmp[1] | (tmp[2] << 8));
+            sh->ys = (int16_t)(tmp[3] | (tmp[4] << 8));
+            sh->xe = (int16_t)(tmp[5] | (tmp[6] << 8));
+            sh->ye = (int16_t)(tmp[7] | (tmp[8] << 8));
+            sh->dur = (int)(tmp[9] | (tmp[10] << 8));
+            sh->count = (int)(unsigned char)tmp[11];
+            sh->mode6 = (int)(unsigned char)tmp[12];
+            sh->serial = ++g_shake_serial;
+            if (getenv("SIM_TRACE"))
+                fprintf(stderr, "[gfx] SHAKE slot=%d xs=%d ys=%d xe=%d ye=%d dur=%d count=%d mode=%d\n",
+                        slot, sh->xs, sh->ys, sh->xe, sh->ye, sh->dur, sh->count, sh->mode6);
         }
     } else if (in->op == 0x006b) {
         /* G20/006b chara-layer variant of 000c (exe 0x42a06e): u16 mode,
@@ -3210,6 +3277,17 @@ int vm_next(Event *ev) {
             }
         } else if (in->g == 0x20) {
             parse_gfx(in);
+            if (g_movie_pending) {
+                g_movie_pending = 0;
+                ev->type = EV_MOVIE;
+                snprintf(ev->movie, sizeof(ev->movie), "%s", g_movie_name);
+                ev->movie_flag = g_movie_flag;
+                ev->movie_arg = g_movie_arg;
+                g_text_carry = 0; g_carry_read = 0;
+                ev->speaker[0] = ev->text[0] = ev->voice[0] = 0;
+                if (getenv("SIM_TRACE")) fprintf(stderr, "[vm] EV_MOVIE %s\n", ev->movie);
+                return 1;
+            }
         } else if (in->g == 0x30) {
             do_sound(in, ev);
         } else if (in->g == 0x40) {
@@ -3708,6 +3786,8 @@ int vm_official_restore(const unsigned char *buf, uint32_t len,
     g_bg_mode = 1;
     g_fx_name[0] = 0;
     g_cg_anim_active = 0; g_cg_anim_name[0] = 0;
+    for (int si = 0; si < 10; si++) g_shake[si].active = 0;
+    g_movie_pending = 0;
     g_efx_name[0] = 0; g_efx_tag = 0;
     g_time_name[0] = 0; g_time_show = 0;
     {

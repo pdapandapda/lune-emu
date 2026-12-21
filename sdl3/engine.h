@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdio.h>
 
-typedef enum { EV_NONE = 0, EV_TEXT, EV_CHOICE, EV_MENU, EV_END, EV_WAIT, EV_STATUS, EV_INHERIT, EV_NAME, EV_INHERIT_LOAD } EvType;
+typedef enum { EV_NONE = 0, EV_TEXT, EV_CHOICE, EV_MENU, EV_END, EV_WAIT, EV_STATUS, EV_INHERIT, EV_NAME, EV_INHERIT_LOAD, EV_MOVIE } EvType;
 
 typedef struct {
     EvType type;
@@ -19,6 +19,9 @@ typedef struct {
     int wait_ms;
     int name_mode; /* EV_NAME: 0=1 field, 1=氏/名, 2=+渾名, 3=+渾名1/2, 4=5 fields */
     int read;      /* text line already seen (official read-text bit) */
+    char movie[96]; /* EV_MOVIE: G20/012c movie file name */
+    int movie_flag; /* EV_MOVIE: payload u8 */
+    int movie_arg;  /* EV_MOVIE: payload u16 */
 } Event;
 
 typedef struct {
@@ -177,6 +180,9 @@ int vm_bg_mode(void);
 int vm_cg_anim_get(char *name, size_t nsz, int *x1, int *y1, int *x2, int *y2,
                    int *sx1, int *sy1, int *sx2, int *sy2, int *dur, int *kind);
 unsigned vm_cg_anim_serial(void);
+/* G20/0262: 10-slot per-layer shake/tween controller */
+int vm_shake_slot_get(int idx, int *active, int *xs, int *xe, int *ys, int *ye,
+                      int *dur, int *count, int *mode6, unsigned *serial);
 const char *vm_fx_name(void);
 const int *vm_fx_args(void);
 int  vm_char_count(void);

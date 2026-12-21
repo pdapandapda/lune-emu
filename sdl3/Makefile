@@ -1,8 +1,8 @@
 CC = gcc
-CFLAGS = -O2 -Wall -Wextra $(shell pkg-config --cflags sdl3 vorbisfile) -I/usr/include/SDL3_ttf
-LDFLAGS = $(shell pkg-config --libs sdl3 vorbisfile) -lSDL3_ttf -lm
-SRC = main.c engine.c grpimg.c ui_assets.c cfg.c audio.c debug.c patch.c
-HDR = engine.h ui_assets.h cfg.h audio.h debug.h patch.h charaview.inc
+CFLAGS = -O2 -Wall -Wextra $(shell pkg-config --cflags sdl3 vorbisfile libavformat libavcodec libswscale libswresample libavutil) -I/usr/include/SDL3_ttf
+LDFLAGS = $(shell pkg-config --libs sdl3 vorbisfile libavformat libavcodec libswscale libswresample libavutil) -lSDL3_ttf -lm
+SRC = main.c engine.c grpimg.c ui_assets.c cfg.c audio.c debug.c patch.c movie.c
+HDR = engine.h ui_assets.h cfg.h audio.h debug.h patch.h movie.h charaview.inc
 BINDIR ?= /usr/local/bin
 DESTDIR ?=
 
