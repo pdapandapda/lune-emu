@@ -173,6 +173,10 @@ void vm_set_glow_flags(int cb, int cd);
 
 const char *vm_bg_name(void);
 int vm_bg_mode(void);
+/* G20/000c animated CG layer (tall-CG scroll / bg pan-zoom) */
+int vm_cg_anim_get(char *name, size_t nsz, int *x1, int *y1, int *x2, int *y2,
+                   int *sx1, int *sy1, int *sx2, int *sy2, int *dur, int *kind);
+unsigned vm_cg_anim_serial(void);
 const char *vm_fx_name(void);
 const int *vm_fx_args(void);
 int  vm_char_count(void);

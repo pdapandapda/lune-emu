@@ -2459,7 +2459,7 @@ static void draw_bg_named(int kind, const char *name, UiTex *tex, float alpha) {
                 UiTex *lt = ui_tex_get(g_ren, layers[i], tint);
                 if (!lt || !lt->tex) continue;
                 float sx = lt->cw > 0 ? (float)WIN_W / (float)lt->cw : 1.0f;
-                float sy = lt->ch > 0 ? (float)WIN_H / (float)lt->ch : 1.0f;
+                float sy = sx; /* canvas space is 1280 wide; tall CGs (1280x1380) stay 1:1 and clip */
                 SDL_SetTextureAlphaMod(lt->tex, a);
                 ui_draw_scaled(lt, (float)lt->px * sx, (float)lt->pt * sy,
                                (float)lt->w * sx, (float)lt->h * sy);
@@ -2469,7 +2469,13 @@ static void draw_bg_named(int kind, const char *name, UiTex *tex, float alpha) {
             if (!tex || !tex->tex) tex = capture_lookup(name);
             if (tex && tex->tex) {
                 SDL_SetTextureAlphaMod(tex->tex, a);
-                ui_draw_scaled(tex, 0, 0, WIN_W, WIN_H);
+                if (tex->cw > 0 && tex->ch > 0) {
+                    float sx = (float)WIN_W / (float)tex->cw;
+                    ui_draw_scaled(tex, (float)tex->px * sx, (float)tex->pt * sx,
+                                   (float)tex->w * sx, (float)tex->h * sx);
+                } else {
+                    ui_draw_scaled(tex, 0, 0, WIN_W, WIN_H);
+                }
                 SDL_SetTextureAlphaMod(tex->tex, 255);
             }
         }
@@ -2484,6 +2490,78 @@ static void draw_bg_named(int kind, const char *name, UiTex *tex, float alpha) {
 
 static void draw_bg_layer(int kind, UiTex *tex, float alpha) {
     draw_bg_named(kind, NULL, tex, alpha);
+}
+
+/* ---- G20/000c animated CG / background layer (tall CG scroll, pan/zoom) ----
+   Canvas transform matches G20/000c exe handler 0x4292bb:
+     left = 640 + x - canvas_w * sx / 2
+     top  = y + canvas_h * (1 - sy) / 2
+   so 100% scale maps to (x,y) directly for 1280-wide canvases; a tall
+   1280x1380 CG at y=-660 shows its bottom 720 rows, y=0 its top 720 rows. */
+static unsigned g_cgl_serial_seen;
+static Uint64 g_cgl_t0;
+
+static void draw_cgl_image(const char *name, float x, float y, float sx, float sy, int kind) {
+    if (!name || !name[0]) return;
+    if (sx <= 0.001f) sx = 0.001f;
+    if (sy <= 0.001f) sy = 0.001f;
+    char layers[4][64];
+    int nl = (kind == 2) ? ui_chara_layers(name, layers) : ui_file_layers(name, layers);
+    if (nl <= 0) nl = ui_file_layers(name, layers);
+    if (nl <= 0) nl = ui_chara_layers(name, layers);
+    float midx = (float)WIN_W / 2.0f;
+    if (nl > 0) {
+        UiTex *first = ui_tex_get(g_ren, layers[0], 0);
+        if (!first || !first->tex) return;
+        float cw = first->cw > 0 ? (float)first->cw : 1280.0f;
+        float ch = first->ch > 0 ? (float)first->ch : 720.0f;
+        float left = midx + x - cw * sx / 2.0f;
+        float top = y + ch * (1.0f - sy) / 2.0f;
+        for (int i = 0; i < nl; i++) {
+            UiTex *lt = ui_tex_get(g_ren, layers[i], 0);
+            if (!lt || !lt->tex) continue;
+            SDL_SetTextureBlendMode(lt->tex, SDL_BLENDMODE_BLEND);
+            ui_draw_scaled(lt, left + (float)lt->px * sx, top + (float)lt->pt * sy,
+                           (float)lt->w * sx, (float)lt->h * sy);
+        }
+    } else {
+        UiTex *t = ui_tex_get(g_ren, name, 0);
+        if (!t || !t->tex) return;
+        float cw = t->cw > 0 ? (float)t->cw : (float)t->w;
+        float ch = t->ch > 0 ? (float)t->ch : (float)t->h;
+        float left = midx + x - cw * sx / 2.0f;
+        float top = y + ch * (1.0f - sy) / 2.0f;
+        SDL_SetTextureBlendMode(t->tex, SDL_BLENDMODE_BLEND);
+        ui_draw_scaled(t, left + (float)t->px * sx, top + (float)t->pt * sy,
+                       (float)t->w * sx, (float)t->h * sy);
+    }
+}
+
+static void draw_cg_anim_layer(Uint64 now) {
+    char name[64];
+    int x1 = 0, y1 = 0, x2 = 0, y2 = 0, s1 = 100, s2 = 100, s3 = 100, s4 = 100, dur = 0;
+    int kind = 1;
+    if (!vm_cg_anim_get(name, sizeof(name), &x1, &y1, &x2, &y2,
+                        &s1, &s2, &s3, &s4, &dur, &kind)) {
+        g_cgl_serial_seen = 0;
+        return;
+    }
+    unsigned ser = vm_cg_anim_serial();
+    if (ser != g_cgl_serial_seen) {
+        g_cgl_serial_seen = ser;
+        g_cgl_t0 = now;
+    }
+    float p = 1.0f;
+    if (dur > 0) {
+        p = (float)(now - g_cgl_t0) / (float)dur;
+        if (p < 0.0f) p = 0.0f;
+        if (p > 1.0f) p = 1.0f;
+    }
+    float x = (float)x1 + ((float)x2 - (float)x1) * p;
+    float y = (float)y1 + ((float)y2 - (float)y1) * p;
+    float sx = ((float)s1 + ((float)s3 - (float)s1) * p) / 100.0f;
+    float sy = ((float)s2 + ((float)s4 - (float)s2) * p) / 100.0f;
+    draw_cgl_image(name, x, y, sx, sy, kind);
 }
 
 static void init_save_dir(const char *pac) {
@@ -6209,6 +6287,8 @@ int main(int argc, char **argv) {
                 g_trans_type = 0;
                 draw_bg_named(g_bg_kind, g_shown_bg, g_bgtex, 1.0f);
             }
+            /* G20/000c animated CG / background layer (drawn above static bg) */
+            draw_cg_anim_layer(tnow);
             /* G20/0x0008 special effect image layer (eyecatch / title1 opening) */
             const char *fxn = vm_fx_name();
             if (fxn && fxn[0]) {

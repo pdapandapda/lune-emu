@@ -85,6 +85,19 @@ static char g_bg_name[64];
 static int g_bg_mode;
 static char g_fx_name[64];
 static int g_fx_arg[6];
+/* G20/000c: animated CG / background layer (exe 0x4292bb).  Header:
+   u16 mode(=1), u8 variant, i16 x1,y1,x2,y2, u16 s1,s2,s3,s4, u16 dur,
+   then image/filemacro name at +21.  Coordinates/sizes follow the canvas
+   convention of G20/000c (left=640+x-cw*sx/2, top=y+ch*(1-sy)/2), so a
+   1280x1380 tall CG at 100% with y=-660 shows the bottom 720 rows and
+   y=0 shows the top 720 rows while scrolling between them. */
+static int g_cg_anim_active;
+static char g_cg_anim_name[64];
+static int g_cg_anim_x1, g_cg_anim_y1, g_cg_anim_x2, g_cg_anim_y2;
+static int g_cg_anim_s1, g_cg_anim_s2, g_cg_anim_s3, g_cg_anim_s4;
+static int g_cg_anim_dur;
+static int g_cg_anim_kind; /* 1 = filemacro CG (000c), 2 = charafilemacro (006b) */
+static unsigned g_cg_anim_serial;
 static CharSlot g_chars[8];
 static int g_char_n;
 static int g_win_style = 1; /* G00/0x50 message window graphic sheet 1/2 */
@@ -1703,6 +1716,23 @@ const char *vm_bg_name(void) { return g_bg_name; }
 int vm_bg_mode(void) { return g_bg_mode; }
 const char *vm_fx_name(void) { return g_fx_name; }
 const int *vm_fx_args(void) { return g_fx_arg; }
+unsigned vm_cg_anim_serial(void) { return g_cg_anim_serial; }
+int vm_cg_anim_get(char *name, size_t nsz, int *x1, int *y1, int *x2, int *y2,
+                   int *sx1, int *sy1, int *sx2, int *sy2, int *dur, int *kind) {
+    if (!g_cg_anim_active) return 0;
+    if (name && nsz) snprintf(name, nsz, "%s", g_cg_anim_name);
+    if (x1) *x1 = g_cg_anim_x1;
+    if (y1) *y1 = g_cg_anim_y1;
+    if (x2) *x2 = g_cg_anim_x2;
+    if (y2) *y2 = g_cg_anim_y2;
+    if (sx1) *sx1 = g_cg_anim_s1;
+    if (sy1) *sy1 = g_cg_anim_s2;
+    if (sx2) *sx2 = g_cg_anim_s3;
+    if (sy2) *sy2 = g_cg_anim_s4;
+    if (dur) *dur = g_cg_anim_dur;
+    if (kind) *kind = g_cg_anim_kind;
+    return 1;
+}
 const char *vm_efx_name(void) { return g_efx_tag ? g_efx_name : ""; }
 int vm_efx_tag(void) { return g_efx_tag; }
 const char *vm_time_name(void) { return g_time_name; }
@@ -2110,12 +2140,63 @@ static void parse_gfx(Ins *in) {
             snprintf(g_bg_name, sizeof(g_bg_name), "%s", (char *)tmp + name_off);
             seen_mark_cg(g_bg_name); /* CG image shown -> mark [HCG] entry seen */
             g_fx_name[0] = 0; /* BG change removes the G20/0x0008 effect layer */
+            g_cg_anim_active = 0; /* ...and clears G20/000c animated CG layers (0x41aca0) */
+            g_cg_anim_name[0] = 0;
             char msg[96];
             snprintf(msg, sizeof(msg), "BG %s", g_bg_name);
             info(msg);
             if (getenv("SIM_TRACE"))
                 fprintf(stderr, "[gfx] op=%04x mode=%d style=%d bg=%s\n",
                         in->op, g_bg_mode, in->op == 0x0001 ? tmp[2] : 0, g_bg_name);
+        }
+    } else if (in->op == 0x000c) {
+        /* G20/000c animated CG / background layer.  Clears the layer set and
+           installs the named image (fm_* filemacro layers or a Bgrd asset)
+           with tweened position/scale over dur ms. */
+        if (n >= 21) {
+            g_cg_anim_x1 = (int16_t)(tmp[3] | (tmp[4] << 8));
+            g_cg_anim_y1 = (int16_t)(tmp[5] | (tmp[6] << 8));
+            g_cg_anim_x2 = (int16_t)(tmp[7] | (tmp[8] << 8));
+            g_cg_anim_y2 = (int16_t)(tmp[9] | (tmp[10] << 8));
+            g_cg_anim_s1 = (int)(tmp[11] | (tmp[12] << 8));
+            g_cg_anim_s2 = (int)(tmp[13] | (tmp[14] << 8));
+            g_cg_anim_s3 = (int)(tmp[15] | (tmp[16] << 8));
+            g_cg_anim_s4 = (int)(tmp[17] | (tmp[18] << 8));
+            g_cg_anim_dur = (int)(tmp[19] | (tmp[20] << 8));
+            snprintf(g_cg_anim_name, sizeof(g_cg_anim_name), "%s", (char *)tmp + 21);
+            g_cg_anim_active = g_cg_anim_name[0] != 0;
+            g_cg_anim_kind = 1;
+            g_cg_anim_serial++;
+            seen_mark_cg(g_cg_anim_name);
+            if (getenv("SIM_TRACE"))
+                fprintf(stderr, "[gfx] CG_ANIM %s (%d,%d)->(%d,%d) s=%d,%d,%d,%d dur=%d\n",
+                        g_cg_anim_name, g_cg_anim_x1, g_cg_anim_y1, g_cg_anim_x2,
+                        g_cg_anim_y2, g_cg_anim_s1, g_cg_anim_s2, g_cg_anim_s3,
+                        g_cg_anim_s4, g_cg_anim_dur);
+        }
+    } else if (in->op == 0x006b) {
+        /* G20/006b chara-layer variant of 000c (exe 0x42a06e): u16 mode,
+           u8 kind, u16 pad, i16 x1,y1,x2,y2, u16 s1..s4, u16 dur, name at
+           +23 (charafilemacro e.g. fm_C01a_03_0_0_0_02). */
+        if (n >= 23) {
+            g_cg_anim_x1 = (int16_t)(tmp[5] | (tmp[6] << 8));
+            g_cg_anim_y1 = (int16_t)(tmp[7] | (tmp[8] << 8));
+            g_cg_anim_x2 = (int16_t)(tmp[9] | (tmp[10] << 8));
+            g_cg_anim_y2 = (int16_t)(tmp[11] | (tmp[12] << 8));
+            g_cg_anim_s1 = (int)(tmp[13] | (tmp[14] << 8));
+            g_cg_anim_s2 = (int)(tmp[15] | (tmp[16] << 8));
+            g_cg_anim_s3 = (int)(tmp[17] | (tmp[18] << 8));
+            g_cg_anim_s4 = (int)(tmp[19] | (tmp[20] << 8));
+            g_cg_anim_dur = (int)(tmp[21] | (tmp[22] << 8));
+            snprintf(g_cg_anim_name, sizeof(g_cg_anim_name), "%s", (char *)tmp + 23);
+            g_cg_anim_active = g_cg_anim_name[0] != 0;
+            g_cg_anim_kind = 2;
+            g_cg_anim_serial++;
+            if (getenv("SIM_TRACE"))
+                fprintf(stderr, "[gfx] CG_ANIM(006b) %s (%d,%d)->(%d,%d) s=%d,%d,%d,%d dur=%d\n",
+                        g_cg_anim_name, g_cg_anim_x1, g_cg_anim_y1, g_cg_anim_x2,
+                        g_cg_anim_y2, g_cg_anim_s1, g_cg_anim_s2, g_cg_anim_s3,
+                        g_cg_anim_s4, g_cg_anim_dur);
         }
     } else if (in->op == 0x006e) {
         /* animated sprite layer: 13 x i16 + name */
@@ -3626,6 +3707,7 @@ int vm_official_restore(const unsigned char *buf, uint32_t len,
              (strcmp(bg, "bl") == 0 || strcmp(bg, "wh") == 0) ? "" : bg);
     g_bg_mode = 1;
     g_fx_name[0] = 0;
+    g_cg_anim_active = 0; g_cg_anim_name[0] = 0;
     g_efx_name[0] = 0; g_efx_tag = 0;
     g_time_name[0] = 0; g_time_show = 0;
     {
