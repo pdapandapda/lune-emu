@@ -1097,3 +1097,24 @@ SYSTEM 设定「ウィンドウ」页 4 行滑块里，第 1 行不透明度已�
   `audio_set_user_volume` 或角色语音播放增益。
 - `S_SOUND_CHECK` 仅在已播过语音时重播 `g_last_voice`，否则 toast。
 上述项保持已显示/可点击/持久化，待后续逐项按官方语义接入。
+
+## 字体真实重载与 VULGAR_WORD 染红 (v3.32)
+
+- 字体选择 `S_FONT_SELECT`：之前只在 3 个名字间循环并 toast。现在
+  `load_fonts()` 先 `text_cache_shutdown()` + `wrap_shutdown()`（旧纹理缓存 key 含旧
+  TTF_Font* 地址、换行缓存按旧字形宽度缓存），再关闭全部旧字体指针（去重，处理
+  fallback 别名），按 `g_set_font_idx` 重开：0=Noto Sans CJK（23.92px）、
+  1=Noto Serif CJK（23.92px）、2=Noto Sans CJK 大字号（29.90px，1.15x）；
+  小号/选项/回想/存档/对话框字体一并重开。`settings_load()` 先载入 FONT，
+  启动 `load_fonts()` 直接采用上次预设；`S_FONT_SELECT` 调用 `reload_fonts()`，
+  失败回退旧预设。日志 `[font] preset=N path=... size=...`。
+  实测：SIM_SYS=2 点击字体按钮 0→1 日志 NotoSerif、`FONT=1` 写盘，重启直接
+  preset=1 且对白正常；再点 1→2 日志 NotoSans 29.90，`FONT=2`，对白换大字号渲染无崩溃。
+- `S_VULGAR_WORD` + `VULGAR_WORD_COLOR`：解析 `[VULGARWORD]` 表（2018 作 34 词；
+  旧作 0 词）。注意 cfg 行是原始 CP932 字节而引擎对白是 UTF-8，词表先经
+  `vm_cp932_to_utf8` 转换再匹配。`draw_wrapped_ex()` 按行查找匹配词并分段绘制，
+  未命中的行仍走整行原路径保证字距不变；命中词用 `VULGAR_WORD_COLOR`(ff0000)
+  覆盖普通/已读黄色。开关 ON 时实时生效。
+  实测 2018 脚本 `00_13_02` 第 7 token「……これがチンポ……、男のチンポぉ……！」：
+  VULGAR=0 红像素 0/白 955；VULGAR=1 红 286/白 791，画面仅两处「チンポ」变红；
+  同目录二次运行叠加已读黄色：红 286/黄 737 正常共存。

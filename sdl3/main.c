@@ -472,8 +472,89 @@ static void wrap_shutdown(void) {
     }
 }
 
-static float draw_wrapped(const char *text, float x, float y, float maxw,
-                          float lineh, SDL_Color col) {
+/* ---- VULGAR_WORD red highlighting --------------------------------------
+   [VULGARWORD] in srp.pac lists words (2018 build: 34 entries; old build has
+   none).  When SYSTEM S_VULGAR_WORD is ON, occurrences inside the dialogue
+   line are drawn in [MESSAGEWINDOW] VULGAR_WORD_COLOR (ff0000) over the
+   normal text/read colour. */
+#define VULGAR_MAX_WORDS 64
+#define VULGAR_WORD_LEN 64
+static char g_vulgar_words[VULGAR_MAX_WORDS][VULGAR_WORD_LEN];
+static int g_vulgar_word_n;
+static int g_vulgar_loaded;
+static void load_vulgar_words(void) {
+    if (g_vulgar_loaded) return;
+    g_vulgar_loaded = 1;
+    g_vulgar_word_n = 0;
+    int n = cfg_count("VULGARWORD");
+    for (int i = 0; i < n && g_vulgar_word_n < VULGAR_MAX_WORDS; i++) {
+        const char *k = cfg_key_at("VULGARWORD", i);
+        if (!k || !k[0] || strchr(k, '=')) continue;
+        /* cfg stores raw CP932 bytes; dialogue text is UTF-8 after engine
+           decode, so convert each word before substring matching. */
+        char utf[VULGAR_WORD_LEN];
+        if (!vm_cp932_to_utf8((const unsigned char *)k, (int)strlen(k), utf, sizeof(utf)))
+            snprintf(utf, sizeof(utf), "%s", k);
+        if (!utf[0]) continue;
+        snprintf(g_vulgar_words[g_vulgar_word_n], VULGAR_WORD_LEN, "%s", utf);
+        g_vulgar_word_n++;
+    }
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[vulgar] words=%d\n", g_vulgar_word_n);
+}
+static int vulgar_mark_line(const char *line, unsigned char *mark, int len) {
+    if (len <= 0) return 0;
+    memset(mark, 0, (size_t)len);
+    int any = 0;
+    for (int i = 0; i < g_vulgar_word_n; i++) {
+        const char *w = g_vulgar_words[i];
+        size_t wl = strlen(w);
+        if (wl < 2) continue;
+        const char *p = line;
+        while ((p = strstr(p, w)) != NULL) {
+            size_t off = (size_t)(p - line);
+            if (off + wl <= (size_t)len) {
+                memset(mark + off, 1, wl);
+                any = 1;
+            }
+            p++;
+        }
+    }
+    return any;
+}
+static void draw_line_styled(const char *line, float x, float y, SDL_Color col,
+                             const SDL_Color *vcol) {
+    if (!line || !*line) return;
+    if (!vcol) { draw_text_shadow(line, x, y, col); return; }
+    int len = (int)strlen(line);
+    if (len >= WRAP_LINE_MAX) len = WRAP_LINE_MAX - 1;
+    unsigned char mark[WRAP_LINE_MAX];
+    if (!vulgar_mark_line(line, mark, len)) {
+        draw_text_shadow(line, x, y, col);
+        return;
+    }
+    float cx = x;
+    int i = 0;
+    while (i < len) {
+        int m = mark[i] ? 1 : 0;
+        int j = i + 1;
+        while (j < len && (mark[j] ? 1 : 0) == m) j++;
+        char seg[WRAP_LINE_MAX];
+        int sl = j - i;
+        memcpy(seg, line + i, (size_t)sl);
+        seg[sl] = 0;
+        SDL_Color sc = m ? *vcol : col;
+        draw_text_cached(g_font, seg, cx + 1.5f, y + 1.5f, (SDL_Color){10, 8, 14, 190});
+        draw_text_cached(g_font, seg, cx, y, sc);
+        int sw = 0, sh = 0;
+        TTF_GetStringSize(g_font, seg, 0, &sw, &sh);
+        cx += (float)sw;
+        i = j;
+    }
+}
+
+static float draw_wrapped_ex(const char *text, float x, float y, float maxw,
+                             float lineh, SDL_Color col, const SDL_Color *vcol) {
     if (!text) return y;
     WrapEnt *hit = NULL;
     for (int i = 0; i < WRAP_SLOTS; i++) {
@@ -547,7 +628,7 @@ static float draw_wrapped(const char *text, float x, float y, float maxw,
     }
     for (int i = 0; i < hit->nl; i++) {
         if (hit->lines[i] && hit->lines[i][0]) {
-            draw_text_shadow(hit->lines[i], x, y, col);
+            draw_line_styled(hit->lines[i], x, y, col, vcol);
             y += lineh;
         } else {
             y += lineh;
@@ -556,30 +637,71 @@ static float draw_wrapped(const char *text, float x, float y, float maxw,
     return y;
 }
 
+static float draw_wrapped(const char *text, float x, float y, float maxw,
+                          float lineh, SDL_Color col) {
+    return draw_wrapped_ex(text, x, y, maxw, lineh, col, NULL);
+}
+
 static SDL_FRect g_choice_rects[12];
 static int g_n_choice_rects;
 
+static int g_set_font_idx;
+
+static void fonts_close_all(void) {
+    TTF_Font *olds[] = { g_font, g_font_small, g_font_choice, g_font_gal,
+                         g_font_slot_no, g_font_slot, g_font_dialog_msg,
+                         g_font_dialog_btn };
+    for (int i = 0; i < (int)(sizeof(olds) / sizeof(olds[0])); i++) {
+        TTF_Font *f = olds[i];
+        if (!f) continue;
+        int dup = 0;
+        for (int j = 0; j < i; j++) if (olds[j] == f) { dup = 1; break; }
+        if (!dup) TTF_CloseFont(f);
+    }
+    g_font = g_font_small = g_font_choice = g_font_gal = NULL;
+    g_font_slot_no = g_font_slot = g_font_dialog_msg = g_font_dialog_btn = NULL;
+}
+
+/* (Re)open every TTF_Font from the active S_FONT_SELECT preset:
+   0 = gothic (Noto Sans CJK), 1 = serif (Noto Serif CJK), 2 = large
+   (Noto Sans CJK at 1.15x size).  Rendered-text and wrap caches are dropped
+   first: their keys reference the old TTF_Font pointers and old glyph
+   advances, so stale entries must not survive a font swap. */
 static int load_fonts(void) {
-    const char *paths[] = {
+    static const char *sans_paths[] = {
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
         "/usr/share/fonts/truetype/vlgothic/VL-Gothic-Regular.ttf",
         "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
         NULL
     };
+    static const char *serif_paths[] = {
+        "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        NULL
+    };
+    text_cache_shutdown();
+    wrap_shutdown();
+    fonts_close_all();
+    int idx = g_set_font_idx;
+    if (idx < 0 || idx > 2) { idx = 0; g_set_font_idx = 0; }
     int fs = cfg_int("MESSAGEWINDOW", "TEXT_FONT", 26);
     int rubi = cfg_int("MESSAGEWINDOW", "RUBI_FONT_SIZE", 13);
     int cfs = cfg_int("SELECT", "SELECT_TEXT_FONT_SIZE", 24);
+    float scale = (idx == 2) ? 1.15f : 0.92f;
+    const char **paths = (idx == 1) ? serif_paths : sans_paths;
     const char *picked = NULL;
     for (int i = 0; paths[i]; i++) {
-        g_font = TTF_OpenFont(paths[i], (float)fs * 0.92f);
+        g_font = TTF_OpenFont(paths[i], (float)fs * scale);
         if (g_font) { picked = paths[i]; break; }
     }
     if (!g_font) return 0;
     snprintf(g_font_path, sizeof(g_font_path), "%s", picked ? picked : "");
     g_font_small = TTF_OpenFont(picked, (float)rubi);
     if (!g_font_small) g_font_small = g_font;
-    g_font_choice = TTF_OpenFont(picked, (float)cfs * 0.92f);
+    g_font_choice = TTF_OpenFont(picked, (float)cfs * (idx == 2 ? 1.0f : 0.92f));
     if (!g_font_choice) g_font_choice = g_font;
     /* slot list uses a serif face in the original game; fall back gracefully */
     const char *serifp = "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc";
@@ -594,8 +716,13 @@ static int load_fonts(void) {
     if (!g_font_dialog_msg) g_font_dialog_msg = g_font_slot;
     g_font_dialog_btn = TTF_OpenFont(serifp, 26.0f);
     if (!g_font_dialog_btn) g_font_dialog_btn = g_font_slot;
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[font] preset=%d path=%s size=%.2f\n",
+                idx, g_font_path, (double)fs * (double)scale);
     return 1;
 }
+
+static int reload_fonts(void) { return load_fonts(); }
 
 static void fill_rect(float x, float y, float w, float h, Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
     SDL_SetRenderDrawColor(g_ren, r, g, b, a);
@@ -824,6 +951,7 @@ static int utf8_prefix(const char *s, int chars, char *out, size_t osz);
 /* message text/name inside the dialogue window (shared by EV_TEXT and a
    CHOICE that directly follows text: prompt + options shown together) */
 static int g_set_read_color;
+static int g_set_vulgar;
 
 static void draw_dialogue_text(const Event *ev, Uint64 now) {
     int mwx = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_X", 0);
@@ -841,6 +969,16 @@ static void draw_dialogue_text(const Event *ev, Uint64 now) {
     if (ev->read && g_set_read_color) {
         cfg_color("MESSAGEWINDOW", "TEXT_READ_COLOR", 0xffff00, &tr, &tg, &tb);
         tcol = (SDL_Color){ tr, tg, tb, 255 };
+    }
+    SDL_Color vcol = { 255, 0, 0, 255 };
+    const SDL_Color *vcolp = NULL;
+    if (g_set_vulgar) {
+        load_vulgar_words();
+        if (g_vulgar_word_n > 0) {
+            cfg_color("MESSAGEWINDOW", "VULGAR_WORD_COLOR", 0xff0000, &tr, &tg, &tb);
+            vcol = (SDL_Color){ tr, tg, tb, 255 };
+            vcolp = &vcol;
+        }
     }
     int maxw = mww - 2 * cfg_int("MESSAGEWINDOW", "TEXT_DRAW_POS_X", 220);
     int lh = TTF_GetFontHeight(g_font) - 2;
@@ -869,9 +1007,9 @@ static void draw_dialogue_text(const Event *ev, Uint64 now) {
     if (ev->speaker[0]) {
         char qt[8400];
         snprintf(qt, sizeof(qt), "\xe3\x80\x8c%s\xe3\x80\x8d", shown_txt);
-        draw_wrapped(qt, (float)txtx, (float)txty, (float)maxw, (float)lh, tcol);
+        draw_wrapped_ex(qt, (float)txtx, (float)txty, (float)maxw, (float)lh, tcol, vcolp);
     } else {
-        draw_wrapped(shown_txt, (float)txtx, (float)txty, (float)maxw, (float)lh, tcol);
+        draw_wrapped_ex(shown_txt, (float)txtx, (float)txty, (float)maxw, (float)lh, tcol, vcolp);
     }
 }
 
@@ -1861,7 +1999,9 @@ static void system_activate(const SysHit *h) {
         return;
     }
     if (!strcmp(p, "S_FONT_SELECT")) {
+        int old = g_set_font_idx;
         g_set_font_idx = (g_set_font_idx + 1) % 3;
+        if (!reload_fonts()) { g_set_font_idx = old; (void)reload_fonts(); }
         g_set_font = g_set_font_idx & 1;
         settings_save();
         static const char *fn[3] = { "font: gothic", "font: serif", "font: large" };
