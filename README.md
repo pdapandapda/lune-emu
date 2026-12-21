@@ -19,6 +19,7 @@
 ## 特性概览
 
 - **C 引擎解释器 + SDL3 前端**：源码位于 `sdl3/`；`engine.c` 解释 VM，`main.c` 负责渲染、输入与存档界面。
+- **渲染后端优先级**：自动按 **Vulkan → OpenGL ES 3 → OpenGL ES 2 → OpenGL → software** 顺序尝试 SDL 渲染器，默认使用可用 GPU 后端（启动打印 `[render] backend=...`）；`SIM_RENDERER=vulkan|gles3|gles2|opengl|software` 可强制指定，亦兼容 `SDL_RENDER_DRIVER`。
 - **构建产物**：`sdl3/lune`（发布版）与 `sdl3/lune-debug`（带后台日志的调试版），支持 `sudo make install` 安装到 `/usr/local/bin`。
 - **存档互通**：42,631 字节槽位存档、24-bit BMP 缩略图及 2,063,470 字节系统档 `savedata.000` 均可与官方 exe 双向读写。
 - **当前状态**：旧作（2016 引擎）主流程、教程、地图、道具、战斗、EXTRA、存读档，以及 2018 新作开场与主要流程均已验证；三作脚本中实际出现的 **91** 个 opcode 已全部完整实现，详见下方全表。第四作《冥刻學園胎動編》新增 `G20/000c`（长 CG 卷动/缩放动画层）、`G20/006b`（角色图层动画层）、`G20/012c`（MPEG 影片播放）、`G20/0262`（10 槽图层抖动/补间系统）与 `G40/0019`（前作继承读取），以上均已实现。
@@ -53,6 +54,7 @@ cd sdl3
 | `SIM_SAVE_DIR=dir` | 指定存档目录 |
 | `SIM_PREV_SAVE_DIR=dir` | 指定前作存档目录（`冥刻學園胎動編` 读取前作 `inheritdata.NNN` 时使用） |
 | `SIM_MOVIE_SKIP=1` | 跳过 `G20/012c` 影片播放（`SIM_SKIP` 也会自动跳过） |
+| `SIM_RENDERER=vulkan\|gles3\|gles2\|opengl\|software` | 强制指定渲染后端（默认按 Vulkan → GLES3 → GLES2 → OpenGL → software 自动选择） |
 | `SIM_DEBUG=1` | 启用调试日志 |
 
 游戏目录下的 `patch/` 是可选的资源覆盖目录：运行时优先读取 `patch/<同名文件>`，不存在则回退游戏目录原文件。脚本归档会按 `srp.pac`、`srp_2.pac` … `srp_10.pac` 顺序叠加（后者同名脚本覆盖前者），图形/音频 pac 也优先取 `patch/` 同名文件。汉化 exe 内嵌的 `srp_2.pac` 可用下列脚本提取：
@@ -297,6 +299,7 @@ pe_util.py vm.py ...   逆向辅助脚本（exe 地址映射、VM 试验、资�
 - 2018 作《ようこそスケベエルフの森へ》开场与主要流程、STORY FLOW 节点解锁/重播验证通过。
 - 2018 作《巨乳エルフ母娘催眠》按攻略走通全部 6 个结局，保留存档位于 `saves/jv_saimin/`；最终 CG 1632/1632、HSC 80/80、EXTRA 100%。
 - 资源 patch：提取汉化 exe 内嵌 `srp_2.pac` 到游戏目录 `patch/` 后，`N0_0010_010` 加载顺序为 `srp.pac(361)` + `patch/srp_2.pac(362)`、配置源取 `patch/srp_2.pac`，对白显示正常简体中文；清空 `patch/` 后回退原 `srp.pac` 并显示日文原文。
+- 渲染后端：默认选择为 `vulkan`；`SIM_RENDERER=gles3/gles2/opengl/software` 与 `SDL_RENDER_DRIVER=opengles2` 均实测正常并输出截图；无 GPU 的 `SDL_VIDEODRIVER=dummy` 自动落到 `software` 正常出帧。
 
 ## 开发记录
 

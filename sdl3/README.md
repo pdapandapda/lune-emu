@@ -1529,3 +1529,35 @@ EXTRA 属于全屏自定义 UI：EXTRA 菜单（脚本 `view` 的 EV_MENU）、C
     `0x6e` 动画层（ai%10）、静态角色层（ci）与 `000c/006b` CG 层（slot 0）。
   - 实测 `0314_K1_0222_040[17]`：`[gfx] SHAKE slot=0 xs=0 ys=30 xe=0 ye=0 dur=300 count=1 mode=0`，
     后续 `[22]/[24]` 重触发正常；`006e` 角色动画层按偏移抖动。
+
+## 渲染后端自动选择：Vulkan → GLES3 → GLES2 → OpenGL → software (v3.48)
+
+- `main.c` 此前使用 `SDL_CreateRenderer(win, NULL)`，SDL3 默认依次尝试回退，
+  本机实际落到 `opengl`。现新增 `create_best_renderer()`，按固定优先级选择：
+  1. `vulkan`（SDL Vulkan 渲染器）；
+  2. `gles3`：`opengles2` 渲染器 + `SDL_GL_CONTEXT_PROFILE_MASK=ES`、
+     `SDL_GL_CONTEXT_MAJOR_VERSION=3`，创建后通过 `SDL_GL_GetAttribute()` 校验
+     确实拿到 ES 3.x 上下文，否则销毁回退；
+  3. `gles2`：同上，请求 ES 2.0；
+  4. `opengl`；
+  5. `software`。
+- SDL3 的 `opengles2` 渲染器只有在窗口带 `SDL_WINDOW_OPENGL` 标志时才会应用
+  ES profile/版本属性（不带标志时两次请求都得到 2.0 上下文）。因此窗口以
+  `SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL` 创建；若视频驱动不支持 GL
+  （如 `SDL_VIDEODRIVER=dummy` 会拒绝该标志），则清除错误后用普通窗口重建，
+  继续尝试 Vulkan / software 回退。
+- 覆盖方式：`SIM_RENDERER=vulkan|gles3|gles2|opengl|software` 强制单一后端
+  （不可用时启动失败并输出 `SDL_CreateRenderer` 错误）；未设置时若存在
+  `SDL_RENDER_DRIVER` 环境变量则交给 SDL 按其列表顺序尝试；启动日志固定打印
+  `[render] backend=<label> (<SDL renderer name>)`。
+- 实测（Xvfb `:97` 与真实 Wayland 会话）：
+  - 默认：`[render] backend=vulkan (vulkan)`，`90_01_opening` 截图正常（真实
+    Wayland 下同样为 vulkan，画面与 GL 后端一致）；
+  - `SIM_RENDERER=gles3` → `backend=gles3 (opengles2)`，
+    `SIM_RENDERER=gles2` → `backend=gles2 (opengles2)`，均已通过 ES 版本校验；
+  - `SIM_RENDERER=opengl` → `opengl`，`software` → `software`，均正常出帧；
+  - `SDL_RENDER_DRIVER=opengles2` → `backend=opengles2 (opengles2)`；
+  - `SDL_VIDEODRIVER=dummy`（无 GPU/GL）：自动重建普通窗口并回退
+    `[render] backend=software (software)`，正常生成截图。
+- 注意：全部绘制仍走 SDL_Renderer API；切换到 Vulkan/GLES 后文字栅格化、
+  影片/GRP 解码仍在 CPU，与 v3.47 说明一致。

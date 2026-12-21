@@ -5517,6 +5517,76 @@ static void draw_name_dialog(void) {
     name_ui_draw_button(g_name_ui.btn_def, "デフォルト", 0);
 }
 
+/* ---- renderer backend selection --------------------------------------
+   Priority: Vulkan > OpenGL ES 3 > OpenGL ES 2 > OpenGL > software.
+   The window is created with SDL_WINDOW_OPENGL so GL context attributes
+   (ES profile, major 2/3) are honoured by SDL_CreateRenderer("opengles2").
+   Override with SIM_RENDERER=vulkan|gles3|gles2|opengl|software (or an
+   SDL_RENDER_DRIVER hint, which is forwarded to SDL's own ordering). */
+static char g_renderer_label[32] = "none";
+
+static SDL_Renderer *try_render_driver(SDL_Window *win, const char *name, const char *label) {
+    SDL_GL_ResetAttributes();
+    SDL_Renderer *r = SDL_CreateRenderer(win, name);
+    if (r) {
+        snprintf(g_renderer_label, sizeof(g_renderer_label), "%s", label);
+        return r;
+    }
+    return NULL;
+}
+
+static SDL_Renderer *try_render_gles(SDL_Window *win, int major, const char *label) {
+    SDL_GL_ResetAttributes();
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, major);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    SDL_Renderer *r = SDL_CreateRenderer(win, "opengles2");
+    if (!r) return NULL;
+    int prof = 0, vmaj = 0, vmin = 0;
+    SDL_GL_GetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, &prof);
+    SDL_GL_GetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, &vmaj);
+    SDL_GL_GetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, &vmin);
+    if (prof != SDL_GL_CONTEXT_PROFILE_ES || vmaj < major) {
+        fprintf(stderr, "[render] %s unavailable (got %s profile=0x%x %d.%d)\n",
+                label, SDL_GetRendererName(r), prof, vmaj, vmin);
+        SDL_DestroyRenderer(r);
+        return NULL;
+    }
+    snprintf(g_renderer_label, sizeof(g_renderer_label), "%s", label);
+    return r;
+}
+
+static SDL_Renderer *create_best_renderer(SDL_Window *win) {
+    const char *sim = getenv("SIM_RENDERER");
+    if (sim && *sim) {
+        if (!strcasecmp(sim, "vulkan")) return try_render_driver(win, "vulkan", "vulkan");
+        if (!strcasecmp(sim, "gles3")) return try_render_gles(win, 3, "gles3");
+        if (!strcasecmp(sim, "gles2")) return try_render_gles(win, 2, "gles2");
+        if (!strcasecmp(sim, "opengl")) return try_render_driver(win, "opengl", "opengl");
+        if (!strcasecmp(sim, "software")) return try_render_driver(win, "software", "software");
+        SDL_GL_ResetAttributes();
+        SDL_Renderer *r = SDL_CreateRenderer(win, NULL);
+        if (r) snprintf(g_renderer_label, sizeof(g_renderer_label), "%s", SDL_GetRendererName(r));
+        return r;
+    }
+    const char *sdl_drv = getenv("SDL_RENDER_DRIVER");
+    if (sdl_drv && *sdl_drv) {
+        SDL_GL_ResetAttributes();
+        SDL_Renderer *r = SDL_CreateRenderer(win, NULL);
+        if (r) {
+            snprintf(g_renderer_label, sizeof(g_renderer_label), "%s", SDL_GetRendererName(r));
+            return r;
+        }
+    }
+    SDL_Renderer *r;
+    if ((r = try_render_driver(win, "vulkan", "vulkan"))) return r;
+    if ((r = try_render_gles(win, 3, "gles3"))) return r;
+    if ((r = try_render_gles(win, 2, "gles2"))) return r;
+    if ((r = try_render_driver(win, "opengl", "opengl"))) return r;
+    if ((r = try_render_driver(win, "software", "software"))) return r;
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     const char *pac = argc > 1 ? argv[1] : "srp.pac";
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -5524,12 +5594,22 @@ int main(int argc, char **argv) {
         return 1;
     }
     dbg_init();
+    /* OPENGL flag is required for SDL's opengles2 renderer to honour the
+       ES profile / major-version attributes (GLES3 vs GLES2).  Video
+       drivers without GL support (e.g. dummy) refuse that flag, so fall
+       back to a plain window where Vulkan/software can still be used. */
     SDL_Window *win = SDL_CreateWindow("Meikoku Gakuen - Tmr-Hiro ADV simulator",
-                                       WIN_W, WIN_H, SDL_WINDOW_RESIZABLE);
-    if (!win) return 1;
+                                       WIN_W, WIN_H, SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL);
+    if (!win) {
+        SDL_ClearError();
+        win = SDL_CreateWindow("Meikoku Gakuen - Tmr-Hiro ADV simulator",
+                               WIN_W, WIN_H, SDL_WINDOW_RESIZABLE);
+    }
+    if (!win) { fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError()); return 1; }
     g_win = win;
-    g_ren = SDL_CreateRenderer(win, NULL);
-    if (!g_ren) return 1;
+    g_ren = create_best_renderer(win);
+    if (!g_ren) { fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError()); return 1; }
+    fprintf(stderr, "[render] backend=%s (%s)\n", g_renderer_label, SDL_GetRendererName(g_ren));
     SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_BLEND);
     SDL_SetRenderLogicalPresentation(g_ren, WIN_W, WIN_H, SDL_LOGICAL_PRESENTATION_LETTERBOX);
     g_frame_tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888,
