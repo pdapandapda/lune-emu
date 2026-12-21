@@ -1160,3 +1160,26 @@ SYSTEM 设定「ウィンドウ」页 4 行滑块里，第 1 行不透明度已�
   `N0_0030_013` 仅语音：CHARA_VOLUME 100 → RMS 3954.9/peak 21306，0 → 0/0。
   `N0_1001_020` 语音+HSE：VP 行1 custom 0/100 → RMS 0 / 1401.4，デフォルト(50%) → 700.5。
   无语音历史点击 S_SOUND_CHECK → `[audio] SE C01a_name frames=154122`。
+
+## 读档方块擦除转场 (v3.34)
+
+之前漏掉的原因：这不是脚本 opcode，也不在 srp.pac 的 `[SYSTEM]`/`[LOAD]` 配置里，
+而是官方 exe 读档恢复路径里硬编码的画面过渡，所以 opcode 统计/配置审计都探测不到。
+从 OBS 录像逐帧测量官方行为并复刻：
+
+- 网格 32×18，每块 40×40（逻辑 1280×720；录制 1080p 即 60×60 物理像素）。
+- 第 (c,r) 块在 `(c+r)×100ms` 开始出现；块内用新画面从左上角起以正方形
+  线性揭开，0→40px 用时 1000ms（旧画面保留在未揭开的右侧/下方）。
+- 整屏左上→右下对角推进，总时长 `(31+17)×100 + 1000 = 5800ms`。
+- 旧画面：打开 LOAD 界面时在模态 UI 绘制前抓取干净帧（`g_want_old_snap`
+  下一帧 readback）；QLOAD 直接在读档前抓取上一帧。成功读档（槽位读档 /
+  确认后读档 / QLOAD）在 `load_slot()` 内调用 `load_transition_begin()`。
+- 合成：`load_transition_build()` 把旧截图整屏画到 `g_load_trans_comp`，
+  再按块把当前新帧 `g_frame_tex` 的已揭开正方形区域(源/目标同坐标)贴回；
+  最终 present 用合成纹理。转场期间屏蔽输入、暂停自动/等待推进；读档成功
+  立即关闭存档槽界面（不走 500ms 淡出）。
+- 实测：`SIM_SL_OPEN=1` 打开 `savedata.001`(map) 从 `N0_0030_013` 白色 CG 读档，
+  0.6s 仅左上角出现小方块，1.5s 左上三角新图/右下旧图，3.5s 仅右下残留，
+  5.5s 仅右下角少量残留，6.0s 完全变为新地图无残留；QLOAD 路径日志同样
+  `[loadtrans] start dur=5800ms`。日志：`[loadtrans] captured pre-load frame 1280x720` /
+  `[loadtrans] start dur=5800ms`。

@@ -69,6 +69,90 @@ static SDL_Renderer *g_ren;
 static SDL_Window *g_win;
 static SDL_Texture *g_frame_tex;   /* 1280x720 offscreen frame (enables captures) */
 
+/* ---- official load transition (read-save block wipe) --------------------
+   Measured from the official exe capture: 32 x 18 blocks of 40x40 logical
+   pixels.  Block (c,r) starts at (c+r)*100ms; each block reveals the newly
+   loaded frame as a top-left square growing linearly from 0 to 40px over
+   1000ms, while the captured pre-load frame stays behind the rest.  Total
+   duration = 48*100 + 1000 = 5800ms.  Not config/script driven: hard-coded
+   in the exe's save-restore path. */
+#define LTRANS_COLS 32
+#define LTRANS_ROWS 18
+#define LTRANS_TILE 40
+#define LTRANS_STEP_MS 100
+#define LTRANS_TILE_MS 1000
+#define LTRANS_TOTAL_MS (((LTRANS_COLS - 1) + (LTRANS_ROWS - 1)) * LTRANS_STEP_MS + LTRANS_TILE_MS)
+static SDL_Surface *g_old_snap;      /* clean gameplay frame captured before load UI */
+static int g_want_old_snap;          /* capture on next render before modal UI */
+static int g_old_snap_fresh;
+static int g_load_trans_active;
+static Uint64 g_load_trans_t0;
+static SDL_Texture *g_load_trans_old;   /* pre-load screenshot */
+static SDL_Texture *g_load_trans_comp;  /* composite target during transition */
+
+static SDL_Surface *capture_frame_surface_now(void) {
+    if (!g_frame_tex || !g_ren) return NULL;
+    SDL_Texture *prev = SDL_GetRenderTarget(g_ren);
+    if (!SDL_SetRenderTarget(g_ren, g_frame_tex)) return NULL;
+    SDL_Surface *ss = SDL_RenderReadPixels(g_ren, NULL);
+    SDL_SetRenderTarget(g_ren, prev);
+    return ss;
+}
+
+static void load_transition_begin(SDL_Surface *surf) {
+    if (!surf) return;
+    if (g_load_trans_old) { SDL_DestroyTexture(g_load_trans_old); g_load_trans_old = NULL; }
+    g_load_trans_old = SDL_CreateTextureFromSurface(g_ren, surf);
+    SDL_DestroySurface(surf);
+    if (!g_load_trans_old) return;
+    SDL_SetTextureBlendMode(g_load_trans_old, SDL_BLENDMODE_NONE);
+    if (!g_load_trans_comp) {
+        g_load_trans_comp = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888,
+                                              SDL_TEXTUREACCESS_TARGET,
+                                              WIN_W, WIN_H);
+    }
+    if (!g_load_trans_comp) {
+        SDL_DestroyTexture(g_load_trans_old); g_load_trans_old = NULL; return;
+    }
+    g_load_trans_active = 1;
+    g_load_trans_t0 = SDL_GetTicks();
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[loadtrans] start dur=%dms\n", LTRANS_TOTAL_MS);
+}
+
+/* Build composite frame into g_load_trans_comp; returns it while active. */
+static SDL_Texture *load_transition_build(Uint64 now) {
+    if (!g_load_trans_active || !g_load_trans_old || !g_load_trans_comp) return NULL;
+    Uint64 el = now >= g_load_trans_t0 ? now - g_load_trans_t0 : 0;
+    if (el >= (Uint64)LTRANS_TOTAL_MS) {
+        g_load_trans_active = 0;
+        return NULL;
+    }
+    SDL_Texture *prev = SDL_GetRenderTarget(g_ren);
+    if (!SDL_SetRenderTarget(g_ren, g_load_trans_comp)) return NULL;
+    SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255);
+    SDL_RenderClear(g_ren);
+    SDL_FRect full = { 0, 0, (float)WIN_W, (float)WIN_H };
+    SDL_SetTextureBlendMode(g_load_trans_old, SDL_BLENDMODE_NONE);
+    SDL_RenderTexture(g_ren, g_load_trans_old, NULL, &full);
+    SDL_SetTextureBlendMode(g_frame_tex, SDL_BLENDMODE_NONE);
+    for (int r = 0; r < LTRANS_ROWS; r++) {
+        for (int c = 0; c < LTRANS_COLS; c++) {
+            Uint64 start = (Uint64)(c + r) * LTRANS_STEP_MS;
+            if (el <= start) continue;
+            Uint64 local = el - start;
+            int sz = (int)(local * (Uint64)LTRANS_TILE / (Uint64)LTRANS_TILE_MS);
+            if (sz <= 0) continue;
+            if (sz > LTRANS_TILE) sz = LTRANS_TILE;
+            SDL_FRect sr = { (float)(c * LTRANS_TILE), (float)(r * LTRANS_TILE),
+                             (float)sz, (float)sz };
+            SDL_RenderTexture(g_ren, g_frame_tex, &sr, &sr);
+        }
+    }
+    SDL_SetRenderTarget(g_ren, prev);
+    return g_load_trans_comp;
+}
+
 /* G20/0x0385 captured frames stored as "capdata%03d" background textures */
 #define CAP_MAX 16
 typedef struct { int used; int slot; UiTex t; } CapEntry;
@@ -2795,6 +2879,14 @@ static int load_slot(int slot, Event *ev, int *have, int *sel,
     fclose(f);
     if (!ok) { push_toast("Q.load failed"); return 0; }
     audio_restore_bgm(bgm, pos);
+    {   /* official block-wipe transition from pre-load screen to loaded scene */
+        SDL_Surface *olds = NULL;
+        if (g_old_snap_fresh && g_old_snap) { olds = g_old_snap; g_old_snap = NULL; }
+        else if (g_old_snap) { SDL_DestroySurface(g_old_snap); g_old_snap = NULL; }
+        g_old_snap_fresh = 0;
+        if (!olds) olds = capture_frame_surface_now();
+        if (olds) load_transition_begin(olds);
+    }
     g_shown_bg[0] = 0;
     g_bgtex = NULL;
     g_bg_kind = 0; g_prev_kind = 0; g_prev_tex = NULL; g_prev_bg[0] = 0; g_trans_type = 0;
@@ -2957,6 +3049,8 @@ static void slot_ui_finish_close(void) {
     g_sl_closing = 0;
     g_sl_alpha = 0.0f;
     g_sl_need_thumb = 0;
+    if (g_old_snap) { SDL_DestroySurface(g_old_snap); g_old_snap = NULL; }
+    g_old_snap_fresh = 0;
     g_sl_del_armed = 0;
     g_sl_del_dialog = 0;
     g_sl_del_id = 0;
@@ -2982,6 +3076,11 @@ static void slot_ui_open(int mode) {
         /* grab the game frame on the next draw, before the slot UI is
            painted (and with the side menu already closed) */
         g_sl_need_thumb = 1;
+    } else if (mode == 1) {
+        /* clean pre-load screenshot for the official load block transition */
+        if (g_old_snap) { SDL_DestroySurface(g_old_snap); g_old_snap = NULL; }
+        g_old_snap_fresh = 0;
+        g_want_old_snap = 1;
     }
     slots_reload();
 }
@@ -3277,6 +3376,11 @@ static void confirm_open_action(int kind, int slot, int action) {
     confirm_open(kind);
     g_confirm_slot = slot;
     g_confirm_action = action;
+    if (action == 2 || action == 3) {
+        if (g_old_snap) { SDL_DestroySurface(g_old_snap); g_old_snap = NULL; }
+        g_old_snap_fresh = 0;
+        g_want_old_snap = 1;
+    }
 }
 static void confirm_no(void) {
     if (getenv("SIM_TRACE")) fprintf(stderr, "[confirm] NO kind=%d\n", g_confirm_kind);
@@ -3284,6 +3388,13 @@ static void confirm_no(void) {
     g_confirm_action = 0;
     g_confirm_press = -1;
     g_mouse_down = 0;
+    if (g_sl_open == 1) {
+        /* back to LOAD screen: re-grab clean frame on next render */
+        g_old_snap_fresh = 0;
+        g_want_old_snap = 1;
+    } else {
+        g_old_snap_fresh = 0;
+    }
 }
 static void confirm_yes(void) {
     int kind = g_confirm_kind;
@@ -3364,7 +3475,7 @@ static void slot_ui_activate(int idx, Event *ev, int *have, int *sel,
             return;
         }
         if (load_slot(id, ev, have, sel, auto_mode, skip_mode, ev_time, SDL_GetTicks()))
-            slot_ui_close();
+            slot_ui_finish_close();
     } else {
         int can = (*have && ev && (ev->type == EV_TEXT || ev->type == EV_CHOICE ||
                                    ev->type == EV_WAIT || ev->type == EV_MENU));
@@ -4491,6 +4602,11 @@ int main(int argc, char **argv) {
             if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                 e.type == SDL_EVENT_MOUSE_BUTTON_UP || e.type == SDL_EVENT_MOUSE_WHEEL)
                 event_to_logical(&e);
+            if (g_load_trans_active) {
+                Uint64 tt = SDL_GetTicks();
+                if (tt < g_load_trans_t0 + (Uint64)LTRANS_TOTAL_MS) continue;
+                g_load_trans_active = 0;
+            }
             if (!g_confirm_kind && (vm_charaview_active() || g_cv_open)) { charaview_event(&e); continue; }
             switch (e.type) {
             case SDL_EVENT_KEY_DOWN:
@@ -4929,6 +5045,11 @@ int main(int argc, char **argv) {
             g_bg_kind = 0; g_trans_type = 0; g_fx_shown[0] = 0;
             g_log_n = 0; g_log_page = 0;
         }
+        if (g_load_trans_active) {
+            Uint64 tt = SDL_GetTicks();
+            if (tt >= g_load_trans_t0 + (Uint64)LTRANS_TOTAL_MS) g_load_trans_active = 0;
+            else { want_advance = 0; want_choice = -1; want_menu = -1; }
+        }
         if (g_pending_action) {
             int pa = g_pending_action, ps = g_pending_slot;
             g_pending_action = 0;
@@ -4941,7 +5062,7 @@ int main(int argc, char **argv) {
             } else if (pa == 2 || pa == 3) {
                 if (load_slot(ps, &ev, &have, &sel, &auto_mode, &skip_mode,
                               &ev_time, SDL_GetTicks())) {
-                    if (g_sl_open) slot_ui_close();
+                    if (g_sl_open) slot_ui_finish_close();
                     if (getenv("SIM_TRACE"))
                         fprintf(stderr, "[load] confirmed slot=%d kind=%s\n",
                                 ps, pa == 3 ? "quick" : "slot");
@@ -5017,7 +5138,7 @@ int main(int argc, char **argv) {
                 sy_done = 1;
             }
         }
-        if (have && ev.type == EV_WAIT && !g_confirm_kind) {
+        if (have && ev.type == EV_WAIT && !g_confirm_kind && !g_load_trans_active) {
             if (want_advance || skip_mode || now >= g_wait_until) {
                 want_advance = 0;
                 have = 0;
@@ -5028,7 +5149,8 @@ int main(int argc, char **argv) {
             want_choice = -1;
             have = 0;
         }
-        if (have && ev.type == EV_CHOICE && auto_mode && !g_confirm_kind && now - ev_time > 700) {
+        if (have && ev.type == EV_CHOICE && auto_mode && !g_confirm_kind &&
+            !g_load_trans_active && now - ev_time > 700) {
             vm_choose(0);
             have = 0;
         }
@@ -5049,7 +5171,8 @@ int main(int argc, char **argv) {
                 g_um_hover = -1;
             }
         }
-        if (have && ev.type == EV_MENU && auto_mode && !g_confirm_kind && now - ev_time > 600) {
+        if (have && ev.type == EV_MENU && auto_mode && !g_confirm_kind &&
+            !g_load_trans_active && now - ev_time > 600) {
             int n = vm_menu_view_count();
             for (int i = 0; i < n; i++) {
                 if (menu_clickable(i) && vm_menu_pick(i)) {
@@ -5061,7 +5184,7 @@ int main(int argc, char **argv) {
         }
         int do_adv = 0;
         int adv_voice_cut = 0;
-        if (have && ev.type == EV_TEXT && !g_confirm_kind) {
+        if (have && ev.type == EV_TEXT && !g_confirm_kind && !g_load_trans_active) {
             if (want_advance) { skip_mode = 0; do_adv = 1; adv_voice_cut = 1; }
             else if (skip_mode) {
                 g_txt_force_full = 1;
@@ -5355,6 +5478,15 @@ int main(int argc, char **argv) {
         }
         if (have && ev.type == EV_INHERIT) draw_inherit_ui(&ev, sel);
 
+        if (g_want_old_snap) {
+            if (g_old_snap) SDL_DestroySurface(g_old_snap);
+            g_old_snap = SDL_RenderReadPixels(g_ren, NULL);
+            g_old_snap_fresh = g_old_snap != NULL;
+            g_want_old_snap = 0;
+            if (getenv("SIM_TRACE") && g_old_snap)
+                fprintf(stderr, "[loadtrans] captured pre-load frame %dx%d\n",
+                        g_old_snap->w, g_old_snap->h);
+        }
         if (g_sl_open == 2 && g_sl_need_thumb) {
             if (g_sl_thumbsrc) SDL_DestroySurface(g_sl_thumbsrc);
             g_sl_thumbsrc = SDL_RenderReadPixels(g_ren, NULL);
@@ -5399,8 +5531,14 @@ int main(int argc, char **argv) {
         float shx = 0, shy = 0;
         vm_shake_get(&shx, &shy);
         SDL_FRect fdst = { shx, shy, (float)WIN_W, (float)WIN_H };
-        SDL_SetTextureBlendMode(g_frame_tex, SDL_BLENDMODE_NONE);
-        SDL_RenderTexture(g_ren, g_frame_tex, NULL, &fdst);
+        {
+            Uint64 pnow = SDL_GetTicks();
+            if (g_load_trans_active) (void)load_transition_build(pnow);
+            SDL_Texture *outtex = g_load_trans_active && g_load_trans_comp
+                                      ? g_load_trans_comp : g_frame_tex;
+            SDL_SetTextureBlendMode(outtex, SDL_BLENDMODE_NONE);
+            SDL_RenderTexture(g_ren, outtex, NULL, &fdst);
+        }
         const char *shot = getenv("SIM_SHOT");
         if (shot && now > (Uint64)atoi(getenv("SIM_SHOT_DELAY") ? getenv("SIM_SHOT_DELAY") : "2500")) {
             SDL_Surface *ss = SDL_RenderReadPixels(g_ren, NULL);
