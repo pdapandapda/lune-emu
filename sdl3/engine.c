@@ -20,7 +20,7 @@ static uint8_t nibswap(uint8_t b) {
 }
 
 typedef struct {
-    char name[17];
+    char name[64];
     uint32_t off, size;
 } PacEnt;
 
@@ -38,7 +38,7 @@ typedef struct {
 } Ins;
 
 typedef struct {
-    char name[17];
+    char name[64];
     Ins *ins;
     int n_ins;
 } Script;
@@ -656,11 +656,9 @@ int vm_init(const char *pac_path) {
     if (!g_ents) return 0;
     for (int i = 0; i < g_nents; i++) {
         const uint8_t *e = g_pac + 7 + (size_t)i * estride;
-        int cn = namelen < 16 ? namelen : 16;
+        int cn = namelen < 63 ? namelen : 63;
         memcpy(g_ents[i].name, e, (size_t)cn);
         g_ents[i].name[cn] = 0;
-        /* ensure NUL even if name fills the field */
-        g_ents[i].name[16] = 0;
         uint32_t rel = rd32(e + namelen);
         g_ents[i].off = data_off + rel;
         g_ents[i].size = rd32(e + namelen + 8);
@@ -793,7 +791,7 @@ static Script *load_script(const char *name) {
     if (g_nscripts >= 512) return NULL;
     Script *sc = &g_scripts[g_nscripts++];
     memset(sc, 0, sizeof(*sc));
-    strncpy(sc->name, name, 16);
+    snprintf(sc->name, sizeof(sc->name), "%s", name);
     const uint8_t *raw = g_pac + g_ents[ei].off;
     uint32_t size = g_ents[ei].size;
     int cap = 256, n = 0;
@@ -2016,6 +2014,10 @@ static void parse_gfx(Ins *in) {
         if (n > 12) {
             for (int i = 0; i < 6; i++) g_fx_arg[i] = (int)(tmp[i * 2] | (tmp[i * 2 + 1] << 8));
             snprintf(g_fx_name, sizeof(g_fx_name), "%s", (char *)tmp + 12);
+            /* G20/0x0008 eyecatch FX images can be registered [HCG] CGs
+               (e.g. fm_003_0001 in 00_03[10]); showing the layer unlocks
+               the CG in the gallery like a normal background CG. */
+            seen_mark_cg(g_fx_name);
             if (getenv("SIM_TRACE"))
                 fprintf(stderr, "[gfx] FX %s args=%d,%d,%d,%d,%d,%d\n", g_fx_name,
                         g_fx_arg[0], g_fx_arg[1], g_fx_arg[2], g_fx_arg[3], g_fx_arg[4], g_fx_arg[5]);
@@ -2642,7 +2644,16 @@ int vm_next(Event *ev) {
             int setup = (pk->g == 0x10) &&
                         (pk->op == 0x29 || pk->op == 0x2b || pk->op == 0x32 ||
                          pk->op == 0x33 || pk->op == 0x34);
-            if (!setup) {
+            /* Menu definition blocks may contain control flow between the
+               setup instructions: 2018/Chinese-patched map menus wrap each
+               G10/0034 item in G10/0004 IF / G10/0001 JMP / G10/0000 LABEL
+               (e.g. 90_02_main builds FAMILY_A/KNIGHT_A conditionally).
+               Execute those without ending the menu-build phase; keep
+               accumulating items until the first real instruction. */
+            int menu_flow = (pk->g == 0x10) &&
+                            (pk->op == 0x00 || pk->op == 0x01 ||
+                             pk->op == 0x04 || pk->op == 0x05);
+            if (!setup && !menu_flow) {
                 g_menu_waiting = 1;
                 int k = 0;
                 for (int mi = 0; mi < g_mnitems && k < 12; mi++) {
@@ -2656,6 +2667,15 @@ int vm_next(Event *ev) {
                     snprintf(ev->opt_text[k], sizeof(ev->opt_text[k]), "%s", mm->label);
                     snprintf(ev->opt_label[k], sizeof(ev->opt_label[k]), "%s", mm->label);
                     k++;
+                }
+                if (k == 0) {
+                    /* nothing selectable (e.g. map menu whose remaining
+                       buttons were all hidden by G10/0004 conditions, only
+                       non-clickable widget items left): do not block,
+                       fall through and execute the pending instruction. */
+                    g_menu_pending = 0;
+                    g_menu_waiting = 0;
+                    continue;
                 }
                 ev->nopts = k;
                 ev->type = EV_MENU;

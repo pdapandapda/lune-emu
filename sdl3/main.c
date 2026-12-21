@@ -2510,15 +2510,25 @@ static void inherit_path(int slot, char *dat, size_t dn) {
    startup and writes it on shutdown. */
 #define SYSDATA_LEN 2063470u
 static unsigned char *g_sysdata_raw;
+static size_t g_sysdata_len = SYSDATA_LEN; /* keep longer official padding
+    (e.g. 2,064,074-byte savedata.000 from the 2018 巨乳 build = this format
+    + 604 zero bytes) intact when loading and writing it back. */
 
 static void sysdata_load(void) {
     char path[720];
     slot_paths(0, path, sizeof(path), NULL, 0);
     FILE *f = fopen(path, "rb");
     if (f) {
-        unsigned char *b = (unsigned char *)malloc(SYSDATA_LEN);
-        if (b && fread(b, 1, SYSDATA_LEN, f) == SYSDATA_LEN) g_sysdata_raw = b;
-        else free(b);
+        long fsz = -1;
+        if (fseek(f, 0, SEEK_END) == 0) fsz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        size_t rlen = (fsz >= (long)SYSDATA_LEN && fsz <= (long)(SYSDATA_LEN + 4096))
+                          ? (size_t)fsz : SYSDATA_LEN;
+        unsigned char *b = (unsigned char *)malloc(rlen);
+        if (b && fread(b, 1, rlen, f) == rlen) {
+            g_sysdata_raw = b;
+            g_sysdata_len = rlen;
+        } else free(b);
         fclose(f);
     }
     if (g_sysdata_raw) {
@@ -2538,7 +2548,7 @@ static void sysdata_save(void) {
     char path[720];
     slot_paths(0, path, sizeof(path), NULL, 0);
     if (!g_sysdata_raw) {
-        g_sysdata_raw = (unsigned char *)calloc(1, SYSDATA_LEN);
+        g_sysdata_raw = (unsigned char *)calloc(1, g_sysdata_len);
         if (!g_sysdata_raw) return;
         size_t nd = sizeof(g_sysdata_defs) / sizeof(g_sysdata_defs[0]);
         for (size_t i = 0; i < nd; i++)
@@ -2551,7 +2561,7 @@ static void sysdata_save(void) {
     vm_readtext_store_system(buf + 0x1d58);
     FILE *f = fopen(path, "wb");
     if (!f) return;
-    int ok = fwrite(buf, 1, SYSDATA_LEN, f) == SYSDATA_LEN;
+    int ok = fwrite(buf, 1, g_sysdata_len, f) == g_sysdata_len;
     fclose(f);
     if (getenv("SIM_TRACE"))
         fprintf(stderr, "[sysdata] saved savedata.000 ok=%d\n", ok);
@@ -4034,6 +4044,24 @@ typedef struct {
 enum { INJ_NONE = 0, INJ_MOVE, INJ_CLICK, INJ_RCLICK, INJ_MDOWN, INJ_MUP, INJ_KEY, INJ_WHEEL, INJ_QUIT };
 static InjEvent g_inj[512];
 static int g_inj_n;
+/* Test automation: SIM_CHOICES="a,b,c,..." picks the given option index at
+   each successive EV_CHOICE (after a short settle), and SIM_SKIP=1 starts in
+   fast-skip mode.  Used to walk story branches without manual clicking. */
+static int g_sim_choices[96];
+static int g_sim_choices_n;
+static int g_sim_choices_i;
+static void parse_sim_choices(const char *spec) {
+    if (!spec || !*spec) return;
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%s", spec);
+    char *save = NULL;
+    for (char *t = strtok_r(buf, ",", &save); t && g_sim_choices_n < 96;
+         t = strtok_r(NULL, ",", &save)) {
+        while (*t == ' ') t++;
+        g_sim_choices[g_sim_choices_n++] = atoi(t);
+    }
+}
+
 
 /* SIM_INPUT="move:320,180@200;click:320,180@600;key:SPACE@900;wheel:0,-1@1200;quit@2000" */
 static void parse_inject(const char *spec) {
@@ -4614,7 +4642,8 @@ int main(int argc, char **argv) {
     int sel = 0;
     int running = 1;
     int auto_mode = getenv("SIM_AUTO") ? 1 : 0;
-    int skip_mode = 0;
+    int skip_mode = getenv("SIM_SKIP") && atoi(getenv("SIM_SKIP")) ? 1 : 0;
+    parse_sim_choices(getenv("SIM_CHOICES"));
     settings_recalc_auto();
     Uint64 ev_time = 0;
     int want_advance = 0;
@@ -4623,6 +4652,24 @@ int main(int argc, char **argv) {
 
     while (running) {
         SDL_Event e;
+        {   /* test hook: SIM_LOAD_SLOT=N loads savedata.00N through the real
+               load_slot() path right after startup (used to branch from the
+               keepsake save slots without driving the LOAD UI). */
+            static int sim_load_done = 0;
+            const char *sls = getenv("SIM_LOAD_SLOT");
+            if (!sim_load_done && sls && *sls) {
+                sim_load_done = 1;
+                int sl = atoi(sls);
+                if (load_slot(sl, &ev, &have, &sel, &auto_mode, &skip_mode,
+                              &ev_time, SDL_GetTicks())) {
+                    if (getenv("SIM_SKIP") && atoi(getenv("SIM_SKIP")))
+                        skip_mode = 1;
+                    if (getenv("SIM_TRACE"))
+                        fprintf(stderr, "[sim] auto-loaded slot=%d have=%d ev=%d\n",
+                                sl, have, (int)ev.type);
+                }
+            }
+        }
         g_ui_ev = &ev; g_ui_have = have;
         ui_tex_frame_tick();
         if (g_inj_n) inject_pump(SDL_GetTicks());
@@ -5078,6 +5125,13 @@ int main(int argc, char **argv) {
         }
 
         if (g_want_exit) break;
+        {
+            const char *qo = getenv("SIM_QUIT_ON");
+            if (qo && *qo && strcmp(vm_cur_script(), qo) == 0) {
+                g_want_exit = 1;
+                break;
+            }
+        }
         if (g_want_title) {
             g_want_title = 0;
             g_confirm_kind = 0;
@@ -5199,7 +5253,36 @@ int main(int argc, char **argv) {
             want_choice = -1;
             have = 0;
         }
-        if (have && ev.type == EV_CHOICE && auto_mode && !g_confirm_kind &&
+        if (have && ev.type == EV_CHOICE && g_sim_choices_i < g_sim_choices_n &&
+            !g_confirm_kind && !g_load_trans_active && now - ev_time > 60) {
+            int ord = g_sim_choices_i + 1;
+            int ci = g_sim_choices[g_sim_choices_i++];
+            if (ci < 0 || ci >= ev.nopts) ci = 0;
+            {   /* SIM_CHOICE_SAVE="5=1,6=2,7=3": before picking choice #ord,
+                   store the moment into save slot N (savedata.00N). */
+                const char *scs = getenv("SIM_CHOICE_SAVE");
+                if (scs && *scs) {
+                    char sb[256];
+                    snprintf(sb, sizeof(sb), "%s", scs);
+                    char *svp = NULL;
+                    for (char *t = strtok_r(sb, ",", &svp); t; t = strtok_r(NULL, ",", &svp)) {
+                        int so = -1, ss = -1;
+                        if (sscanf(t, "%d=%d", &so, &ss) == 2 && so == ord && ss >= 1) {
+                            int ok = save_slot(ss, &ev, have, sel);
+                            if (ok) slots_reload();
+                            if (getenv("SIM_TRACE"))
+                                fprintf(stderr, "[simchoice] saved slot=%d at choice#%d ok=%d\n", ss, ord, ok);
+                        }
+                    }
+                }
+            }
+            if (getenv("SIM_TRACE"))
+                fprintf(stderr, "[simchoice] %d/%d pick=%d (%.80s) script=%s\n",
+                        g_sim_choices_i, g_sim_choices_n, ci, ev.opt_text[ci],
+                        vm_cur_script());
+            vm_choose(ci);
+            have = 0;
+        } else if (have && ev.type == EV_CHOICE && auto_mode && !g_confirm_kind &&
             !g_load_trans_active && now - ev_time > 700) {
             vm_choose(0);
             have = 0;
@@ -5259,37 +5342,51 @@ int main(int argc, char **argv) {
         }
         if (!have) {
             want_choice = -1;
-            if (vm_next(&ev)) {
-                have = 1;
-                ev_time = now;                sel = 0;
-                if (ev.type == EV_TEXT) text_begin(now);
-                if (ev.type == EV_TEXT)
-                    dbg_logf("ev ", "EV_TEXT script=%s spk=%s voice=%s text=%s", vm_cur_script(),
-                             ev.speaker, ev.voice, ev.text);
-                else if (ev.type == EV_CHOICE || ev.type == EV_MENU)
-                    dbg_logf("ev ", "EV_%s script=%s nopts=%d",
-                             ev.type == EV_CHOICE ? "CHOICE" : "MENU", vm_cur_script(), ev.nopts);
-                else if (ev.type == EV_WAIT)
-                    dbg_logf("ev ", "EV_WAIT script=%s ms=%d", vm_cur_script(), ev.wait_ms);
-                if (ev.type == EV_TEXT || (ev.type == EV_CHOICE && ev.text[0])) {
-                    log_push(&ev);
-                    if (ev.voice[0]) { snprintf(g_last_voice, sizeof(g_last_voice), "%s", ev.voice); audio_on_sound(SND_VOICE_PLAY, ev.voice, 0); }
-                    else audio_on_sound(SND_VOICE_STOP, NULL, 0);
-                if (skip_mode && ev.voice[0] && g_set_vskip)
-                    skip_mode = 0;
-                if (skip_mode && ev.type == EV_TEXT && g_set_eskip &&
-                    (strstr(ev.text, "射精") || strstr(ev.text, "イク"))) 
-                    skip_mode = 0;
+            for (;;) {
+                if (!vm_next(&ev)) break;
+                    have = 1;
+                    ev_time = now;                sel = 0;
+                    if (ev.type == EV_TEXT) text_begin(now);
+                    if (ev.type == EV_TEXT)
+                        dbg_logf("ev ", "EV_TEXT script=%s spk=%s voice=%s text=%s", vm_cur_script(),
+                                 ev.speaker, ev.voice, ev.text);
+                    else if (ev.type == EV_CHOICE || ev.type == EV_MENU)
+                        dbg_logf("ev ", "EV_%s script=%s nopts=%d",
+                                 ev.type == EV_CHOICE ? "CHOICE" : "MENU", vm_cur_script(), ev.nopts);
+                    else if (ev.type == EV_WAIT)
+                        dbg_logf("ev ", "EV_WAIT script=%s ms=%d", vm_cur_script(), ev.wait_ms);
+                    if (ev.type == EV_TEXT || (ev.type == EV_CHOICE && ev.text[0])) {
+                        log_push(&ev);
+                        if (ev.voice[0]) { snprintf(g_last_voice, sizeof(g_last_voice), "%s", ev.voice); audio_on_sound(SND_VOICE_PLAY, ev.voice, 0); }
+                        else audio_on_sound(SND_VOICE_STOP, NULL, 0);
+                    if (skip_mode && ev.voice[0] && g_set_vskip)
+                        skip_mode = 0;
+                    if (skip_mode && ev.type == EV_TEXT && g_set_eskip &&
+                        (strstr(ev.text, "射精") || strstr(ev.text, "イク"))) 
+                        skip_mode = 0;
+                    }
+                    if (ev.type == EV_MENU || ev.type == EV_END ||
+                        (ev.type == EV_CHOICE && g_set_sskip)) {
+                        skip_mode = 0;
+                    } else if (ev.type == EV_WAIT) {
+                        Uint64 ms = (Uint64)ev.wait_ms;
+                        if (getenv("SIM_NOWAIT")) ms = 0;
+                        g_wait_until = now + ms;
+                        if (getenv("SIM_TRACE")) fprintf(stderr, "[wait] %llums\n", (unsigned long long)ms);
+                    }
+                    if (getenv("SIM_SKIP") && atoi(getenv("SIM_SKIP")))
+                        skip_mode = 1;   /* automation: keep skipping after menus */
+                /* SIM_FAST_SKIP: consume chains of skipped EV_TEXT events in
+                   a tight loop (same VM/audio/unlock side effects, no frame
+                   render between lines). */
+                if (ev.type == EV_TEXT && skip_mode && !g_confirm_kind &&
+                    !g_load_trans_active && getenv("SIM_FAST_SKIP") &&
+                    atoi(getenv("SIM_FAST_SKIP"))) {
+                    if (g_set_voice_cut) audio_on_sound(SND_VOICE_STOP, NULL, 0);
+                    have = 0;
+                    continue;
                 }
-                if (ev.type == EV_MENU || ev.type == EV_END ||
-                    (ev.type == EV_CHOICE && g_set_sskip)) {
-                    skip_mode = 0;
-                } else if (ev.type == EV_WAIT) {
-                    Uint64 ms = (Uint64)ev.wait_ms;
-                    if (getenv("SIM_NOWAIT")) ms = 0;
-                    g_wait_until = now + ms;
-                    if (getenv("SIM_TRACE")) fprintf(stderr, "[wait] %llums\n", (unsigned long long)ms);
-                }
+                break;
             }
         }
 

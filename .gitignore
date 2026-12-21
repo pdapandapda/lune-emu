@@ -14,3 +14,7 @@ sdl3/lune-debug
 # Python
 __pycache__/
 *.pyc
+
+# Local playthrough keepsakes / test saves
+saves/
+test_jv/
