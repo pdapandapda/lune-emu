@@ -919,6 +919,7 @@ static char g_choice_labels[12][64];
    the option boxes ("アイテムを使用しますか？" + はい/いいえ).  Keep the last
    displayed text so a CHOICE that directly follows attaches it. */
 static int g_text_carry;
+static int g_carry_read;
 static char g_carry_speaker[96];
 static char g_carry_text[4096];
 
@@ -1498,6 +1499,7 @@ int vm_set_entry(const char *name) {
     g_cur = sc;
     g_ip = 0;
     g_sp = 0;
+    g_read_row = 0;
     g_finished = 0;
     g_bg_mode = 0;
     g_gal_active = 0;
@@ -2516,7 +2518,7 @@ int vm_deserialize(FILE *f, Event *ev, int *have, int *sel) {
        EV_MENU forever.  The trailing menu block (or the setup-opcode
        fallback) restores the saved menu state afterwards. */
     vm_menu_clear();
-    g_text_carry = 0;
+    g_text_carry = 0; g_carry_read = 0;
     g_carry_speaker[0] = 0;
     g_carry_text[0] = 0;
     g_glow_cb = 0;
@@ -2581,7 +2583,7 @@ int vm_next(Event *ev) {
                 }
                 ev->nopts = k;
                 ev->type = EV_MENU;
-                g_text_carry = 0;
+                g_text_carry = 0; g_carry_read = 0;
                 if (getenv("SIM_TRACE"))
                     fprintf(stderr, "[menu] wait script=%s ip=%d items=%d visible=%d\n",
                             g_cur->name, g_ip, g_mnitems, k);
@@ -2600,7 +2602,7 @@ int vm_next(Event *ev) {
         int token_was_read = readtext_test(g_read_row, (uint32_t)(g_ip - 1));
         if (!token_was_read) readtext_mark(g_read_row, (uint32_t)(g_ip - 1));
         if (!((in->g == 0x10 && in->op == 0x00) || (in->g == 0x10 && in->op == 0x14)))
-            g_text_carry = 0;
+            g_text_carry = 0; g_carry_read = 0;
         if (g_trace_cb) {
             char desc[96];
             trace_desc(in, desc, sizeof(desc));
@@ -2630,7 +2632,7 @@ int vm_next(Event *ev) {
                    N+1 lines (start.txt uses it once when starting a new game);
                    not a text instruction.  Reset our carried text metadata. */
                 int lines = in->dlen > 0 ? nibswap(in->data[0]) : 0;
-                g_text_carry = 0;
+                g_text_carry = 0; g_carry_read = 0;
                 g_carry_speaker[0] = 0;
                 g_carry_text[0] = 0;
                 if (getenv("SIM_TRACE"))
@@ -2651,6 +2653,7 @@ int vm_next(Event *ev) {
                 ev->voice[0] = 0;
                 ev->type = EV_TEXT;
                 ev->read = token_was_read;
+                g_carry_read = token_was_read;
                 g_carry_speaker[0] = 0;
                 snprintf(g_carry_text, sizeof(g_carry_text), "%s", ev->text);
                 g_text_carry = 1;
@@ -2673,6 +2676,7 @@ int vm_next(Event *ev) {
             snprintf(ev->voice, sizeof(ev->voice), "%s", vid);
             ev->type = EV_TEXT;
             ev->read = token_was_read;
+            g_carry_read = token_was_read;
             snprintf(g_carry_speaker, sizeof(g_carry_speaker), "%s", ev->speaker);
             snprintf(g_carry_text, sizeof(g_carry_text), "%s", ev->text);
             g_text_carry = 1;
@@ -2768,7 +2772,7 @@ int vm_next(Event *ev) {
                             which, slot, loaded);
                 if (which == 3) {
                     ev->type = EV_STATUS;
-                    g_text_carry = 0;
+                    g_text_carry = 0; g_carry_read = 0;
                     return 1;
                 }
             }
@@ -2847,7 +2851,7 @@ int vm_next(Event *ev) {
                                         g_choice_labels[auto_sel], g_uc_espot[0],
                                         g_uc_espot[1], g_uc_espot[2], g_uc_espot[3]);
                             g_ip = pos;
-                            g_text_carry = 0;
+                            g_text_carry = 0; g_carry_read = 0;
                             g_carry_speaker[0] = 0;
                             g_carry_text[0] = 0;
                             continue;
@@ -2859,7 +2863,8 @@ int vm_next(Event *ev) {
                         snprintf(ev->speaker, sizeof(ev->speaker), "%s", g_carry_speaker);
                         snprintf(ev->text, sizeof(ev->text), "%s", g_carry_text);
                         ev->voice[0] = 0;
-                        g_text_carry = 0;
+                        ev->read = g_carry_read;
+                        g_text_carry = 0; g_carry_read = 0;
                     }
                     return 1;
                 }
@@ -2996,7 +3001,7 @@ int vm_next(Event *ev) {
                 g40_inherit_pending = 1;
                 if (getenv("SIM_TRACE")) fprintf(stderr, "[vm] G40/0018 inherit save chooser\n");
                 ev->type = EV_INHERIT;
-                g_text_carry = 0;
+                g_text_carry = 0; g_carry_read = 0;
                 return 1;
             } else if (in->op == 0x0028) {
                 /* toggle object 0x200101 (exe 0x42b7b1 -> 0x420350) */
@@ -3414,7 +3419,7 @@ int vm_official_restore(const unsigned char *buf, uint32_t len,
             a->img_h = (int)off_rd32(sl + 0x50);
         }
     }
-    g_text_carry = 0;
+    g_text_carry = 0; g_carry_read = 0;
     g_carry_speaker[0] = 0;
     g_carry_text[0] = 0;
 
