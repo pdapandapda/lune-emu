@@ -1068,3 +1068,32 @@ SYSTEM 设定「ウィンドウ」页 4 行滑块里，第 1 行不透明度已�
 - 回想/剧情脚本：`N0_1001_020` 0→887、`N0_3001_010` 0→2431、`N1_0031_011` 0→1583；
 - 2018 作（用旧作 UI 资源兼容跑文本）：`00_04`(op3) 26→1579、`00_02`(op6) 0→411、
   `00_01`(op0 旁白) 0→880；矩阵行分别为 4 / 2 且位模式正确。
+
+## SYSTEM 模态菜单收敛与缺失项审计 (v3.31)
+
+- SYSTEM 显示时禁止顶/底/侧边弹出菜单：
+  - 新增 `system_menu_open(page)`，所有入口（标题顶栏 SYSTEM、侧栏 SYSTEM、底栏
+    SYSTEM/SYSTEM2、右键、S 键、SIM_SYS）统一调用：立即 `side_menu_close_immediate()`，
+    并把底栏 `g_bottom_hover/g_bottom_anim/g_bottom_off` 与 `g_top_in_strip` 复位。
+  - `draw_bottom_toolbar` / `draw_persistent_toolbar` / `draw_top_hover_menu` /
+    `draw_map_menu_bar` / `draw_side_menu` 增加 `g_sys_open` 显式 return 守卫，
+    即使上层调用来自 `draw_dialogue_ui` 或不经过 ui_groups_update 也不会画出。
+- 实测（真实标题→START→剧情流程，逻辑 1280x720 输入）：
+  - 打开 SYSTEM 后鼠标依次移到顶部(640,10)、底部(640,690)、右侧(1250,360)：
+    截图仅 SYSTEM 文本设定页，无顶栏 MAPMENU、底栏、右侧 SAVE/LOAD/SYSTEM 栏；
+  - 对照组不打开 SYSTEM 同样移动到右侧：右侧边栏正常出现，顶部/底部悬停正常，
+    证明守卫只拦 SYSTEM 模态期间。
+  - 流程：15 次点击过 attention/lune/brand 到标题 → START → 剧情对白；`S` 打开 SYSTEM。
+
+同时审计了 SYSTEM 五页所有 `S_*` 部件，仍未真正接引擎的项：
+- `S_FONT_SELECT`：只在 3 个预设间循环 + toast，`TTF_OpenFont` 字体从未重建。
+- `S_VULGAR_WORD` / `[MESSAGEWINDOW] VULGAR_WORD_COLOR`：只存开关与颜色，
+  未按 `[VULGARWORD]`（2018 作有词表，旧作无）给粗俗词染红。
+- `S_GRAPHIC`、`S_TEST_GRAPHIC`（映射为 `g_set_startup_dialog`）：只存值，无消费点。
+- `S_MES_CONFIRM` 4 个 ON/OFF：已存 `g_set_mes_confirm[4]`，但 EXIT/TITLE/关闭窗口
+  的确认框未按开关跳过。
+- `S_SOUND_HSE` / `S_SOUND_HSE03` 各 4 个 ON/OFF、`S_VP_SOUND_DOWN` /
+  `S_VP_SOUND_DOWN_VOLUME`、`S_CHARA_VOLUME` 8 路：只存值/画滑块，未传入
+  `audio_set_user_volume` 或角色语音播放增益。
+- `S_SOUND_CHECK` 仅在已播过语音时重播 `g_last_voice`，否则 toast。
+上述项保持已显示/可点击/持久化，待后续逐项按官方语义接入。

@@ -19,6 +19,7 @@
 #define WIN_H 720
 
 static TTF_Font *g_font;
+static int g_sys_open;
 static char g_font_path[512]; /* picked CJK font file, reused by charaview */
 static int g_set_window_stat = 0, g_set_window_base_draw = 1;
 static TTF_Font *g_font_small;
@@ -648,6 +649,7 @@ static void draw_asset_in_canvas(const char *name, int tint, float ox, float oy)
    whole group slides up from below the screen when summoned.  Callable
    from dialogue, choice boxes and script menus alike. */
 static void draw_bottom_toolbar(void) {
+    if (g_sys_open) return;
     if (g_bar_n <= 0) return; /* build without a group-2 hover toolbar */
     if (g_bottom_off >= (float)g_bar_h - 0.5f) return;
     char an[64];
@@ -674,6 +676,7 @@ static void draw_bottom_toolbar(void) {
 }
 
 static void draw_persistent_toolbar(void) {
+    if (g_sys_open) return;
     int mwx = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_X", 0);
     int mwy = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_Y", 463);
     char an[64];
@@ -704,6 +707,7 @@ static void draw_persistent_toolbar(void) {
 }
 
 static void draw_top_hover_menu(void) {
+    if (g_sys_open) return;
     char an[64];
     UiTex *bg;
     UiTex *sheet;
@@ -1227,7 +1231,18 @@ static void draw_script_menu(void) {
 }
 
 /* ---------- [SYSTEM] and [MENU] config driven menus ---------- */
-static int g_sys_open, g_sys_page = 2, g_sys_max = 5;
+static int g_sys_page = 2, g_sys_max = 5;
+/* SYSTEM is modal: entering it always tears down edge hover menus and the
+   bottom toolbar animation immediately, so no popup can linger/trigger. */
+static void system_menu_open(int page) {
+    g_sys_open = 1;
+    if (page > 0) g_sys_page = page;
+    side_menu_close_immediate();
+    g_bottom_hover = 0;
+    g_bottom_anim = 0;
+    g_bottom_off = (float)g_bar_h;
+    g_top_in_strip = 0;
+}
 typedef struct { int x, y, w, h; int page, idx, count, row; char part[48]; } SysHit;
 static SysHit g_sys_hits[128];
 static int g_sys_hit_n;
@@ -1357,8 +1372,7 @@ static int mapmenu_hit(float mx, float my) {
 
 static void mapmenu_activate(const char *a) {
     if (strcasecmp(a, "SYSTEM") == 0) {
-        g_sys_open = 1;
-        g_sys_page = 1;
+        system_menu_open(1);
     } else if (strcasecmp(a, "TITLE") == 0) {
         confirm_open(2);
     } else if (strcasecmp(a, "EXIT") == 0) {
@@ -1368,7 +1382,7 @@ static void mapmenu_activate(const char *a) {
 }
 
 static void draw_map_menu_bar(void) {
-    if (!g_mmb_visible) return;
+    if (g_sys_open || !g_mmb_visible) return;
     UiTex *base = ui_tex_get(g_ren, "sys_mode_menu_base", 0);
     if (base && base->tex)
         ui_draw_scaled(base, (float)base->px, (float)base->pt,
@@ -1699,10 +1713,10 @@ static void load_system_cfg(void) {
     if (g_sys_max < 1) g_sys_max = 1;
     const char *env = getenv("SIM_SYS");
     if (env && *env) {
-        g_sys_open = 1;
         g_sys_page = atoi(env);
         if (g_sys_page < 1) g_sys_page = 1;
         if (g_sys_page > g_sys_max) g_sys_page = g_sys_max;
+        system_menu_open(g_sys_page);
     }
 }
 
@@ -3408,8 +3422,7 @@ static void side_menu_click(void) {
         side_menu_close_immediate();
         slot_ui_open(1);
     } else if (strcasecmp(a, "SYSTEM") == 0 || strcasecmp(a, "SYSTEM2") == 0) {
-        side_menu_close_immediate();
-        g_sys_open = 1;
+        system_menu_open(0);
     } else if (strcasecmp(a, "TITLE") == 0) {
         side_menu_close_immediate();
         confirm_open(2);
@@ -3470,8 +3483,7 @@ static void twb_action(const char *a, Event *ev, int *have, int *sel,
     } else if (strcasecmp(a, "LOAD") == 0) {
         slot_ui_open(1);
     } else if (strcasecmp(a, "SYSTEM") == 0 || strcasecmp(a, "SYSTEM2") == 0) {
-        g_sys_open = 1;
-        g_sys_page = 1;
+        system_menu_open(1);
     } else if (strcasecmp(a, "TITLE") == 0) {
         confirm_open(2);
     } else if (strcasecmp(a, "EXIT") == 0) {
@@ -3570,7 +3582,7 @@ static void draw_backlog(void) {
 }
 
 static void draw_side_menu(void) {
-    if (!g_side_open || g_side_alpha <= 0.001f) return;
+    if (g_sys_open || !g_side_open || g_side_alpha <= 0.001f) return;
     ui_global_alpha = g_side_alpha;
     char nm[64];
     win_asset(nm, sizeof(nm), "sys_window_menu_a");
@@ -4484,7 +4496,7 @@ int main(int argc, char **argv) {
                         g_text_hidden = 0; continue;
                     }
                 }
-                if (k == SDLK_S) { g_sys_open = 1; continue; }
+                if (k == SDLK_S) { system_menu_open(0); continue; }
                 if (k == SDLK_ESCAPE) running = 0;
                 else if (k == SDLK_A) { auto_mode = !auto_mode; if (auto_mode) skip_mode = 0; }
                 else if (k == SDLK_UP && have && ev.type == EV_CHOICE && sel > 0) sel--;
@@ -4588,7 +4600,7 @@ int main(int argc, char **argv) {
                     (ev.type == EV_TEXT || ev.type == EV_WAIT) &&
                     !g_side_open && !title_menu_state(&ev, have)) {
                     int rc = g_set_rclick;
-                    if (rc == 1) g_sys_open = 1;
+                    if (rc == 1) system_menu_open(0);
                     else if (rc == 2) g_text_hidden = 1;
                     else if (rc == 3) { skip_mode = !skip_mode; if (skip_mode) auto_mode = 0; ev_time = SDL_GetTicks(); }
                     else if (rc == 4) { auto_mode = !auto_mode; if (auto_mode) skip_mode = 0; ev_time = SDL_GetTicks(); }
