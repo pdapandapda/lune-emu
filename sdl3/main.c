@@ -370,6 +370,19 @@ static int ui_action_visible(const char *action) {
     return 1;
 }
 
+/* EXTRA screens are full-screen custom UIs: the EXTRA top menu
+   (script "view" EV_MENU), CG/HSCENE/MUSIC galleries and the character
+   viewer must not summon the top hover menu, bottom toolbar or right-edge
+   side menu.  Recalled-story playback (vm_replay_active) deliberately keeps
+   the story toolbar (with QSAVE/QLOAD/SAVE/LOAD filtered). */
+static int extra_ui_active(void) {
+    if (vm_gallery_active()) return 1;
+    if (vm_charaview_active()) return 1;
+    if (vm_replay_active()) return 0;
+    const char *sc = vm_cur_script();
+    return sc && strcasecmp(sc, "view") == 0;
+}
+
 /* ---- toasts ---- */
 #define MAXTOAST 6
 static char g_toast[MAXTOAST][160];
@@ -874,7 +887,7 @@ static void draw_asset_in_canvas(const char *name, int tint, float ox, float oy)
    whole group slides up from below the screen when summoned.  Callable
    from dialogue, choice boxes and script menus alike. */
 static void draw_bottom_toolbar(void) {
-    if (g_sys_open) return;
+    if (g_sys_open || extra_ui_active()) return;
     if (g_bar_n <= 0) return; /* build without a group-2 hover toolbar */
     if (g_bottom_off >= (float)g_bar_h - 0.5f) return;
     char an[64];
@@ -901,7 +914,7 @@ static void draw_bottom_toolbar(void) {
 }
 
 static void draw_persistent_toolbar(void) {
-    if (g_sys_open) return;
+    if (g_sys_open || extra_ui_active()) return;
     int mwx = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_X", 0);
     int mwy = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_Y", 463);
     char an[64];
@@ -932,7 +945,7 @@ static void draw_persistent_toolbar(void) {
 }
 
 static void draw_top_hover_menu(void) {
-    if (g_sys_open) return;
+    if (g_sys_open || extra_ui_active()) return;
     char an[64];
     UiTex *bg;
     UiTex *sheet;
@@ -1618,7 +1631,7 @@ static void mapmenu_activate(const char *a) {
 }
 
 static void draw_map_menu_bar(void) {
-    if (g_sys_open || !g_mmb_visible) return;
+    if (g_sys_open || extra_ui_active() || !g_mmb_visible) return;
     UiTex *base = ui_tex_get(g_ren, "sys_mode_menu_base", 0);
     if (base && base->tex)
         ui_draw_scaled(base, (float)base->px, (float)base->pt,
@@ -3795,7 +3808,7 @@ static int ext_twb_allowed(const Event *ev, int have) {
     if (g_confirm_kind) return 0;
     if (g_sl_open || g_sys_open || g_log_open || g_text_hidden) return 0;
     if (title_menu_state(ev, have)) return 0;
-    if (vm_gallery_active()) return 0;
+    if (extra_ui_active()) return 0;
     if (ev->type == EV_END || ev->type == EV_STATUS) return 0;
     return 1;
 }
@@ -3907,7 +3920,7 @@ static void draw_backlog(void) {
 }
 
 static void draw_side_menu(void) {
-    if (g_sys_open || !g_side_open || g_side_alpha <= 0.001f) return;
+    if (g_sys_open || extra_ui_active() || !g_side_open || g_side_alpha <= 0.001f) return;
     ui_global_alpha = g_side_alpha;
     char nm[64];
     win_asset(nm, sizeof(nm), "sys_window_menu_a");
@@ -4723,7 +4736,7 @@ int main(int argc, char **argv) {
             case SDL_EVENT_MOUSE_WHEEL:
                 g_mouse_x = e.wheel.mouse_x; g_mouse_y = e.wheel.mouse_y;
                 dbg_input("WHEEL %+.1f @ (%.0f, %.0f)", (double)e.wheel.y, e.wheel.mouse_x, e.wheel.mouse_y);
-                if (!g_sl_open && !g_log_open && !g_sys_open && have &&
+                if (!g_sl_open && !g_log_open && !g_sys_open && !extra_ui_active() && have &&
                     (ev.type == EV_TEXT || ev.type == EV_WAIT)) {
                     if (g_set_bwheel == 0 && e.wheel.y > 0) { g_log_open = 1; g_log_page = 0; }
                     else if (g_set_bwheel != 0 && e.wheel.y > 0) {
@@ -4797,7 +4810,10 @@ int main(int argc, char **argv) {
                     } else if (k == SDLK_LEFT && g_gal_view_variant > 0) g_gal_view_variant--;
                     continue;
                 }
-                if (k == SDLK_L) { g_log_open = 1; g_log_page = 0; continue; }
+                if (k == SDLK_L) {
+                    if (extra_ui_active()) continue;
+                    g_log_open = 1; g_log_page = 0; continue;
+                }
                 if (have && ev.type == EV_INHERIT) {
                     if (k == SDLK_ESCAPE) {
                         vm_inherit_resolve(-1);
@@ -4826,7 +4842,10 @@ int main(int argc, char **argv) {
                         g_text_hidden = 0; continue;
                     }
                 }
-                if (k == SDLK_S) { system_menu_open(0); continue; }
+                if (k == SDLK_S) {
+                    if (!extra_ui_active()) system_menu_open(0);
+                    continue;
+                }
                 if (k == SDLK_ESCAPE) running = 0;
                 else if (k == SDLK_A) { auto_mode = !auto_mode; if (auto_mode) skip_mode = 0; }
                 else if (k == SDLK_UP && have && ev.type == EV_CHOICE && sel > 0) sel--;
@@ -4928,7 +4947,8 @@ int main(int argc, char **argv) {
                 /* S_RCLICK assignment: SYSTEM / hide window / skip / auto */
                 if (e.button.button == SDL_BUTTON_RIGHT && have && !g_before_title &&
                     (ev.type == EV_TEXT || ev.type == EV_WAIT) &&
-                    !g_side_open && !title_menu_state(&ev, have)) {
+                    !g_side_open && !title_menu_state(&ev, have) &&
+                    !extra_ui_active()) {
                     int rc = g_set_rclick;
                     if (rc == 1) system_menu_open(0);
                     else if (rc == 2) g_text_hidden = 1;
@@ -4954,20 +4974,22 @@ int main(int argc, char **argv) {
                     g_top_in_strip = 1;
                     ui_handled = 1;
                 }
-                if (!ui_handled && e.button.button == SDL_BUTTON_LEFT && !g_side_open) {
+                if (!ui_handled && e.button.button == SDL_BUTTON_LEFT && !g_side_open &&
+                    !extra_ui_active()) {
                     int hw = hud_button_hit(mx, my, &ev, have);
                     if (hw >= 0) { g_hud_press = hw; ui_handled = 1; }
                 }
                 if (ui_handled) {
                     /* HUD UseItem/status pressed; trigger on release */
-                } else if (g_side_open && mx >= (float)g_side_gx) {
+                } else if (g_side_open && !extra_ui_active() && mx >= (float)g_side_gx) {
                     if (e.button.button == SDL_BUTTON_RIGHT) { side_menu_close_immediate(); continue; }
                     g_side_hover = side_menu_hit(mx, my);
                     g_side_pressed = 1;
                     side_menu_click();
                     ui_handled = 1;
-                } else if (have && (ev.type == EV_TEXT || ev.type == EV_CHOICE ||
-                                    ev.type == EV_MENU || ev.type == EV_WAIT)) {
+                } else if (have && !extra_ui_active() &&
+                           (ev.type == EV_TEXT || ev.type == EV_CHOICE ||
+                            ev.type == EV_MENU || ev.type == EV_WAIT)) {
                     for (int bi = 0; bi < g_bar_n; bi++) {
                         BarBtn *b = &g_bar_btns[bi];
                         if (!ui_action_visible(b->action)) continue;
@@ -5106,7 +5128,7 @@ int main(int argc, char **argv) {
                             !g_before_title &&
                             !g_text_hidden &&
                             !g_log_open && !g_sl_open && !g_sys_open && !g_confirm_kind &&
-                            !title_menu_state(&ev, have) && !vm_gallery_active();
+                            !title_menu_state(&ev, have) && !extra_ui_active();
             ui_groups_update(ui_active, now);
         }
         {

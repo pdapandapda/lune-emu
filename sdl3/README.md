@@ -1210,3 +1210,20 @@ SYSTEM 设定「ウィンドウ」页 4 行滑块里，第 1 行不透明度已�
 - v3.35 的菜单残留重置保持启用：标题界面读档后不再出现 `title2` 覆盖，实测默认
   配置下读取 `N1_0034_011` 存档后 1.9s 直接显示新 CG/对白窗口，无旧标题残影。
 - 待有完整两作官方读档对照素材后再确认触发条件，决定是否按作品/条件恢复默认。
+
+## EXTRA 界面禁用顶/底/侧边弹出菜单 (v3.37)
+
+EXTRA 属于全屏自定义 UI：EXTRA 菜单（脚本 `view` 的 EV_MENU）、CG/HSCENE/MUSIC
+画廊和角色鉴赏器都不应弹出顶部悬停菜单、底部工具栏或右侧边栏（含右键/S 键菜单）。
+
+- 新增 `extra_ui_active()`：`vm_gallery_active()` / `vm_charaview_active()`，以及
+  非回想播放状态下的当前脚本 `view`。回想播放（`vm_replay_active()`）保持原有
+  剧情工具栏（仍按 v3.23 隐藏 QSAVE/QLOAD/SAVE/LOAD）。
+- 绘制层：`draw_bottom_toolbar` / `draw_persistent_toolbar` / `draw_top_hover_menu` /
+  `draw_map_menu_bar` / `draw_side_menu` 入口统一拦截 `extra_ui_active()`。
+- 输入层：`ext_twb_allowed()`、`ui_groups_update(ui_active)` 排除 EXTRA（侧栏立即
+  关闭、底栏归位）；右键 SYSTEM、S 键、底部栏/HUD/侧栏点击、L 键与滚轮回溯、
+  `draw_side_menu` 直接 guard 同样屏蔽。
+- 实测（标题→EXTRA，鼠标依次移到顶 640,10 / 底 640,700 / 右 1250,360 截图）：
+  EXTRA 菜单、CG GALLERY、MUSIC GALLERY、CHARACTER VIEWER 均只显示自身界面，
+  无顶部横条/底部工具栏/右侧栏。
