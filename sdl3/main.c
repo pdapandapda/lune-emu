@@ -99,8 +99,17 @@ static SDL_Surface *capture_frame_surface_now(void) {
     return ss;
 }
 
+static int load_trans_wanted(void) {
+    /* Official load block-wipe is NOT always played (observed on 2016/2018
+       builds and condition still unknown), so keep the implementation
+       disabled by default; opt in with SIM_LOADTRANS=1 for research. */
+    const char *e = getenv("SIM_LOADTRANS");
+    return e && *e && strcmp(e, "0") != 0;
+}
+
 static void load_transition_begin(SDL_Surface *surf) {
     if (!surf) return;
+    if (!load_trans_wanted()) { SDL_DestroySurface(surf); return; }
     if (g_load_trans_old) { SDL_DestroyTexture(g_load_trans_old); g_load_trans_old = NULL; }
     g_load_trans_old = SDL_CreateTextureFromSurface(g_ren, surf);
     SDL_DestroySurface(surf);
@@ -2879,13 +2888,16 @@ static int load_slot(int slot, Event *ev, int *have, int *sel,
     fclose(f);
     if (!ok) { push_toast("Q.load failed"); return 0; }
     audio_restore_bgm(bgm, pos);
-    {   /* official block-wipe transition from pre-load screen to loaded scene */
+    if (load_trans_wanted()) {
+        /* opt-in block-wipe transition from pre-load screen to loaded scene */
         SDL_Surface *olds = NULL;
         if (g_old_snap_fresh && g_old_snap) { olds = g_old_snap; g_old_snap = NULL; }
         else if (g_old_snap) { SDL_DestroySurface(g_old_snap); g_old_snap = NULL; }
         g_old_snap_fresh = 0;
         if (!olds) olds = capture_frame_surface_now();
         if (olds) load_transition_begin(olds);
+    } else if (g_old_snap) {
+        SDL_DestroySurface(g_old_snap); g_old_snap = NULL; g_old_snap_fresh = 0;
     }
     g_shown_bg[0] = 0;
     g_bgtex = NULL;
@@ -3076,8 +3088,8 @@ static void slot_ui_open(int mode) {
         /* grab the game frame on the next draw, before the slot UI is
            painted (and with the side menu already closed) */
         g_sl_need_thumb = 1;
-    } else if (mode == 1) {
-        /* clean pre-load screenshot for the official load block transition */
+    } else if (mode == 1 && load_trans_wanted()) {
+        /* clean pre-load screenshot for the optional block transition */
         if (g_old_snap) { SDL_DestroySurface(g_old_snap); g_old_snap = NULL; }
         g_old_snap_fresh = 0;
         g_want_old_snap = 1;
@@ -3376,7 +3388,7 @@ static void confirm_open_action(int kind, int slot, int action) {
     confirm_open(kind);
     g_confirm_slot = slot;
     g_confirm_action = action;
-    if (action == 2 || action == 3) {
+    if ((action == 2 || action == 3) && load_trans_wanted()) {
         if (g_old_snap) { SDL_DestroySurface(g_old_snap); g_old_snap = NULL; }
         g_old_snap_fresh = 0;
         g_want_old_snap = 1;
@@ -3388,7 +3400,7 @@ static void confirm_no(void) {
     g_confirm_action = 0;
     g_confirm_press = -1;
     g_mouse_down = 0;
-    if (g_sl_open == 1) {
+    if (g_sl_open == 1 && load_trans_wanted()) {
         /* back to LOAD screen: re-grab clean frame on next render */
         g_old_snap_fresh = 0;
         g_want_old_snap = 1;
