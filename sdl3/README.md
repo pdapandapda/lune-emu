@@ -1025,3 +1025,27 @@ SYSTEM 设定「ウィンドウ」页 4 行滑块里，第 1 行不透明度已�
   底部窗带同一点实际 RGB 为 (26,25,29) vs (26,9,5)，R 保持、G/B 分别按
   96/255≈0.376、48/255≈0.188 缩放，与乘法合成预期逐通道一致；运行后
   `lune_system.cfg` 正确写回 `WINDOW_RGB=255,96,48`。
+
+## 已读文字变色接入 (v3.29)
+
+此前 `S_READ_TEXT_COLOR`（SYSTEM 第 2 页）只持久化开关，`[MESSAGEWINDOW]`
+`TEXT_READ_COLOR=ffff00` 从未使用，已读文本位矩阵也只是随 savedata.000 原样保留。
+逆向官方 exe 后补齐：
+
+- 官方结构：savedata.000 `0x1d58` 起 2000 行 × 1024 字节位矩阵；行 =
+  `G50/0014` 事件/场景组 ID，bit = 当前脚本指令下标（最大支持 8192）。
+  0x42dec0 查位、0x42df00 置位；文本执行前先保存旧值，已置位时
+  0x4260a0 按 `S_READ_TEXT_COLOR && TEXT_READ_COLOR` 选字色，否则用
+  `TEXT_COLOR`（白色）。
+- `engine.c` 新增 `g_readtext` 矩阵与 `g_read_row`：每条指令取指时若为
+  `G50/0014` 先更新行号，再查/置当前 token 位并记 `token_was_read`；
+  `Event.read` 传给前端。调用栈帧同时保存/恢复行号（嵌套 CALL/RET，
+  无 G50/0014 的子脚本沿用调用方行号），与官方位分布一致。
+- `main.c` 的 `sysdata_load/save` 读写 `savedata.000+0x1d58` 的矩阵通过
+  `vm_readtext_load_system/store_system`；`draw_dialogue_text` 在
+  `ev->read && g_set_read_color` 时读取 `TEXT_READ_COLOR`（默认 ffff00）
+  用于角色名与正文，关闭开关则保持白色。
+- 验证：`N0_0030_013` 空档首次运行「真矢／はいっ」为白色（黄色像素 71 基线），
+  退出写 savedata.000（2,063,470 字节）后同目录再运行同句变为黄色（黄色像素
+  359）；`READ_TEXT_COLOR=0` 再次运行恢复白色（71）。矩阵行 7 = {0..5,20..27}
+  对应 90_MAP00 从 `off` 标签 20 开始执行、Time00 切回行 0、返回后恢复行 7。

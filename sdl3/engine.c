@@ -48,8 +48,10 @@ static int g_nscripts;
 
 static Script *g_cur;
 static int g_ip;
+static uint32_t official_script_evid(Script *sc);
 typedef struct { Script *s; int ip; } Frame;
 static Frame g_stack[64];
+static uint32_t g_stack_row[64];
 static int g_sp;
 static int g_finished;
 static void (*g_info_cb)(const char *msg);
@@ -301,6 +303,35 @@ static void seen_mark_cg(const char *name) {
    (official 0x425ac0 calls 0x42e000 after a successful load). */
 static void seen_mark_hsc(const char *name) {
     if (name && name[0]) (void)seen_set_hsc(name, 1);
+}
+/* Official read-text bit matrix: savedata.000 +0x1d58, 2000 rows of
+   1024 bytes.  Row = G50/0x14 payload (event/scene group id), bit =
+   script instruction index (0..8191).  Exe 0x42dec0 tests a bit, 0x42df00
+   sets it; 0x4260a0 uses the pre-mark result to pick TEXT_READ_COLOR for
+   already-read lines.  Every executed token is marked, matching the exe. */
+#define READTEXT_ROWS 2000u
+#define READTEXT_ROW_BYTES 1024u
+#define READTEXT_BYTES (READTEXT_ROWS * READTEXT_ROW_BYTES)
+static unsigned char g_readtext[READTEXT_BYTES];
+static uint32_t g_read_row;
+static int readtext_test(uint32_t row, uint32_t bit)
+{
+    if (row >= READTEXT_ROWS || bit >= READTEXT_ROW_BYTES * 8u) return 0;
+    return (g_readtext[row * READTEXT_ROW_BYTES + (bit >> 3)] >> (bit & 7u)) & 1;
+}
+static void readtext_mark(uint32_t row, uint32_t bit)
+{
+    if (row >= READTEXT_ROWS || bit >= READTEXT_ROW_BYTES * 8u) return;
+    g_readtext[row * READTEXT_ROW_BYTES + (bit >> 3)] |= (unsigned char)(1u << (bit & 7u));
+}
+void vm_readtext_load_system(const unsigned char *mat)
+{
+    if (mat) memcpy(g_readtext, mat, READTEXT_BYTES);
+    else memset(g_readtext, 0, READTEXT_BYTES);
+}
+void vm_readtext_store_system(unsigned char *mat)
+{
+    if (mat) memcpy(mat, g_readtext, READTEXT_BYTES);
 }
 static int g_rnd_val[2];   /* G50/0x1e random % n (two small slots) */
 static int g_rnd_n;
@@ -791,13 +822,14 @@ static int find_label(Script *sc, const char *label) {
 }
 
 static void stack_push(void) {
-    if (g_sp < 64) { g_stack[g_sp].s = g_cur; g_stack[g_sp].ip = g_ip; g_sp++; }
+    if (g_sp < 64) { g_stack[g_sp].s = g_cur; g_stack[g_sp].ip = g_ip; g_stack_row[g_sp] = g_read_row; g_sp++; }
 }
 static int stack_pop(void) {
     if (g_sp <= 0) return 0;
     g_sp--;
     g_cur = g_stack[g_sp].s;
     g_ip = g_stack[g_sp].ip;
+    g_read_row = g_stack_row[g_sp];
     if (g_replay_active && g_sp <= g_replay_base_sp) g_replay_active = 0;
     return 1;
 }
@@ -2463,6 +2495,8 @@ int vm_deserialize(FILE *f, Event *ev, int *have, int *sel) {
     g_finished = (int)fin;
     g_sp = (int)sp;
     for (uint32_t i = 0; i < sp; i++) { g_stack[i].s = fs[i]; g_stack[i].ip = (int)stk_ip[i]; }
+    for (uint32_t i = 0; i < sp && i < 64; i++) g_stack_row[i] = official_script_evid(fs[i]);
+    g_read_row = official_script_evid(g_cur);
     snprintf(g_menu_base, sizeof(g_menu_base), "%s", mbase);
     snprintf(g_menu_button, sizeof(g_menu_button), "%s", mbtn);
     snprintf(g_bg_name, sizeof(g_bg_name), "%s", bg);
@@ -2555,6 +2589,16 @@ int vm_next(Event *ev) {
             }
         }
         Ins *in = &g_cur->ins[g_ip++];
+        /* official token-start hook (0x4260a0 -> 0x42dec0/0x42df00):
+           G50/0x14 sets the read row first, then test-and-set the bit for
+           this token index.  token_was_read picks TEXT_READ_COLOR. */
+        if (in->g == 0x50 && in->op == 0x14 && in->dlen >= 2) {
+            uint32_t rv = (uint32_t)nibswap(in->data[0]) |
+                          ((uint32_t)nibswap(in->data[1]) << 8);
+            if (rv < READTEXT_ROWS) g_read_row = rv;
+        }
+        int token_was_read = readtext_test(g_read_row, (uint32_t)(g_ip - 1));
+        if (!token_was_read) readtext_mark(g_read_row, (uint32_t)(g_ip - 1));
         if (!((in->g == 0x10 && in->op == 0x00) || (in->g == 0x10 && in->op == 0x14)))
             g_text_carry = 0;
         if (g_trace_cb) {
@@ -2606,6 +2650,7 @@ int vm_next(Event *ev) {
                 ev->speaker[0] = 0;
                 ev->voice[0] = 0;
                 ev->type = EV_TEXT;
+                ev->read = token_was_read;
                 g_carry_speaker[0] = 0;
                 snprintf(g_carry_text, sizeof(g_carry_text), "%s", ev->text);
                 g_text_carry = 1;
@@ -2627,6 +2672,7 @@ int vm_next(Event *ev) {
             clean_text(txt, ev->text, sizeof(ev->text));
             snprintf(ev->voice, sizeof(ev->voice), "%s", vid);
             ev->type = EV_TEXT;
+            ev->read = token_was_read;
             snprintf(g_carry_speaker, sizeof(g_carry_speaker), "%s", ev->speaker);
             snprintf(g_carry_text, sizeof(g_carry_text), "%s", ev->text);
             g_text_carry = 1;
@@ -3292,6 +3338,7 @@ int vm_official_restore(const unsigned char *buf, uint32_t len,
 
     g_cur = cur;
     g_ip = ip;
+    g_read_row = official_script_evid(cur);
     g_finished = 0;
     g_sp = 0;
     {
@@ -3306,6 +3353,7 @@ int vm_official_restore(const unsigned char *buf, uint32_t len,
             if (!fs) continue;
             g_stack[g_sp].s = fs;
             g_stack[g_sp].ip = (int)off_rd32(r + 128);
+            g_stack_row[g_sp] = official_script_evid(fs);
             g_sp++;
         }
     }

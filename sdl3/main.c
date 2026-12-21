@@ -819,6 +819,8 @@ static int utf8_prefix(const char *s, int chars, char *out, size_t osz);
 
 /* message text/name inside the dialogue window (shared by EV_TEXT and a
    CHOICE that directly follows text: prompt + options shown together) */
+static int g_set_read_color;
+
 static void draw_dialogue_text(const Event *ev, Uint64 now) {
     int mwx = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_X", 0);
     int mwy = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_Y", 463);
@@ -832,6 +834,10 @@ static void draw_dialogue_text(const Event *ev, Uint64 now) {
     unsigned char tr, tg, tb;
     cfg_color("MESSAGEWINDOW", "TEXT_COLOR", 0xffffff, &tr, &tg, &tb);
     SDL_Color tcol = { tr, tg, tb, 255 };
+    if (ev->read && g_set_read_color) {
+        cfg_color("MESSAGEWINDOW", "TEXT_READ_COLOR", 0xffff00, &tr, &tg, &tb);
+        tcol = (SDL_Color){ tr, tg, tb, 255 };
+    }
     int maxw = mww - 2 * cfg_int("MESSAGEWINDOW", "TEXT_DRAW_POS_X", 220);
     int lh = TTF_GetFontHeight(g_font) - 2;
     /* SYSTEM テキスト速度: reveal one character per interval; a click while
@@ -2242,6 +2248,7 @@ static void sysdata_load(void) {
         for (int i = 0; i < 256; i++) vm_var_set(4, i, g_sysdata_raw[i]);
         for (int i = 0; i < 256; i++) vm_var_set(5, i, g_sysdata_raw[0x100 + i]);
         vm_seen_load_system(g_sysdata_raw + 0x200, g_sysdata_raw + 0x9d0);
+        vm_readtext_load_system(g_sysdata_raw + 0x1d58);
         if (getenv("SIM_TRACE"))
             fprintf(stderr, "[sysdata] loaded savedata.000 ($sta/$sys/$hsc/$cgv banks)\n");
     } else {
@@ -2264,6 +2271,7 @@ static void sysdata_save(void) {
     for (int i = 0; i < 256; i++) buf[i] = (unsigned char)vm_var_get(4, i);
     for (int i = 0; i < 256; i++) buf[0x100 + i] = (unsigned char)vm_var_get(5, i);
     vm_seen_store_system(buf + 0x200, buf + 0x9d0);
+    vm_readtext_store_system(buf + 0x1d58);
     FILE *f = fopen(path, "wb");
     if (!f) return;
     int ok = fwrite(buf, 1, SYSDATA_LEN, f) == SYSDATA_LEN;
