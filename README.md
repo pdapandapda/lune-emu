@@ -14,6 +14,7 @@
 ```bash
 cd sdl3
 make            # 生成 lune 与 lune-debug
+sudo make install  # 安装到 /usr/local/bin（lune 与 lune-debug）
 ./lune --help   # 或直接运行
 ```
 
