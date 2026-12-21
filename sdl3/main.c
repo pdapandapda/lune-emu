@@ -778,6 +778,10 @@ static void draw_click_wait_anim(void) {
     }
 }
 
+/* message-window RGB tint (SYSTEM S_WINDOW_STAT rows 2..4), applied with
+   SDL_SetTextureColorMod over the alpha-modulated sys_window_base */
+static int g_set_win_rgb[3] = {255,255,255};
+
 static void draw_dialogue_ui(int emit_voice, const char *voice) {
     int mwx = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_X", 0);
     int mwy = cfg_int("MESSAGEWINDOW", "MW_DRAW_POS_Y", 463);
@@ -789,9 +793,15 @@ static void draw_dialogue_ui(int emit_voice, const char *voice) {
         if (wt && wt->tex) {
             int op = g_set_window_stat;
             if (op < 0 || op > 255) op = 255;
+            int wr = g_set_win_rgb[0], wg = g_set_win_rgb[1], wb = g_set_win_rgb[2];
+            if (wr < 0) wr = 0; else if (wr > 255) wr = 255;
+            if (wg < 0) wg = 0; else if (wg > 255) wg = 255;
+            if (wb < 0) wb = 0; else if (wb > 255) wb = 255;
             SDL_SetTextureAlphaMod(wt->tex, (Uint8)op);
+            SDL_SetTextureColorMod(wt->tex, (Uint8)wr, (Uint8)wg, (Uint8)wb);
             ui_draw_scaled(wt, (float)mwx + (float)wt->px, (float)mwy + (float)wt->pt,
                            (float)wt->w, (float)wt->h);
+            SDL_SetTextureColorMod(wt->tex, 255, 255, 255);
             SDL_SetTextureAlphaMod(wt->tex, 255);
         }
     }
@@ -1263,7 +1273,6 @@ static int g_set_finish_effect = 1;
 static int g_set_vp_snd[3] = {0,0,0};    /* voice-play effect rows: 0 default 1 custom */
 static int g_set_espot[4] = {0,0,0,0};   /* 0 choices 1 inside 2 outside */
 static int g_set_chara_vol[8] = {70,70,70,70,70,70,70,70};
-static int g_set_win_rgb[3] = {255,255,255};
 static int g_set_font_idx = 0;           /* font dialog preset 0..2 */
 static char g_last_voice[96];            /* last played voice for SOUND_CHECK test */
 static Uint64 g_auto_delay = 1200;
@@ -1541,6 +1550,7 @@ static void settings_save(void) {
             g_set_auto_voice_cut, g_set_read_color, g_set_vulgar, g_set_rclick, g_set_bwheel);
     fprintf(f, "GRAPHIC=%d\nWINDOW_STAT=%d\nWINDOW_BASE_DRAW=%d\nNS_MODE=%d\nWS_MODE=%d\n",
             g_set_graphic, g_set_window_stat, g_set_window_base_draw, g_set_nsmode, g_set_wsmode);
+    fprintf(f, "WINDOW_RGB=%d,%d,%d\n", g_set_win_rgb[0], g_set_win_rgb[1], g_set_win_rgb[2]);
     fprintf(f, "SCREEN_FULL=%d\nSCREEN_GROUP=%d\n", g_set_screen_full, g_set_screen_group);
     fprintf(f, "MES_CONFIRM=%d,%d,%d,%d,%d,%d,%d,%d\n", g_set_mes_confirm[0], g_set_mes_confirm[1],
             g_set_mes_confirm[2], g_set_mes_confirm[3], g_set_mes_confirm[4], g_set_mes_confirm[5],
@@ -1593,6 +1603,7 @@ static void settings_load(void) {
         else if (!strcmp(line, "GRAPHIC")) g_set_graphic = atoi(v);
         else if (!strcmp(line, "WINDOW_STAT")) g_set_window_stat = atoi(v);
         else if (!strcmp(line, "WINDOW_BASE_DRAW")) g_set_window_base_draw = atoi(v);
+        else if (!strcmp(line, "WINDOW_RGB")) parse_int_list(v, g_set_win_rgb, 3, 255);
         else if (!strcmp(line, "NS_MODE")) g_set_nsmode = atoi(v);
         else if (!strcmp(line, "WS_MODE")) g_set_wsmode = atoi(v);
         else if (!strcmp(line, "SCREEN_FULL")) g_set_screen_full = atoi(v) ? 1 : 0;

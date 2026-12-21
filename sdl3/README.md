@@ -1007,3 +1007,21 @@ type10/20/1，音乐 cell 的 type30(曲目) 与 type31(STOP) 完全没接入，
 保持播放高亮；点 STOP 后 `[audio]` 停止且无高亮；点 RETURN 回到 EXTRA 菜单。
 冥刻学园版显示 21 首曲目，hover / 播放 BGM01 / STOP 正常，页面对齐官方
 `musmode`/`musmode_on` 素材。
+
+## 文本框 RGB 合成接入与持久化 (v3.28)
+
+SYSTEM 设定「ウィンドウ」页 4 行滑块里，第 1 行不透明度已通过
+`SDL_SetTextureAlphaMod` 作用于 `sys_window_base01/02`，但 R/G/B 三行此前只写进
+`g_set_win_rgb` 供滑块显示，绘制路径完全没使用，也不写进 `lune_system.cfg`。
+
+现已实现：
+- `draw_dialogue_ui()` 绘制消息窗口底图时，在不透明度同一处增加
+  `SDL_SetTextureColorMod(wt->tex, g_set_win_rgb[0], g_set_win_rgb[1], g_set_win_rgb[2])`
+  （越界钳制到 0..255），绘制后恢复 255,255,255 与 alpha 255，避免污染缓存纹理。
+  默认 255,255,255 与旧行为完全一致。
+- `g_set_win_rgb` 声明提前到 `draw_dialogue_ui` 之前；`settings_save()/settings_load()`
+  新增 `WINDOW_RGB=r,g,b`（`parse_int_list(..., 3, 255)`），重启后保留用户调色。
+- 验证：`N0_0030_013`（真矢对白）下 `WINDOW_RGB=255,255,255` 与 `255,96,48` 截取
+  底部窗带同一点实际 RGB 为 (26,25,29) vs (26,9,5)，R 保持、G/B 分别按
+  96/255≈0.376、48/255≈0.188 缩放，与乘法合成预期逐通道一致；运行后
+  `lune_system.cfg` 正确写回 `WINDOW_RGB=255,96,48`。
