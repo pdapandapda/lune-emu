@@ -15,6 +15,9 @@
 #include <strings.h>
 #include <sys/stat.h>
 
+static void sysdata_sync_display(void);
+static void sysdata_apply_display(void);
+
 #define WIN_W 1280
 #define WIN_H 720
 
@@ -1840,6 +1843,7 @@ static void settings_save(void) {
             g_set_chara_vol[0], g_set_chara_vol[1], g_set_chara_vol[2], g_set_chara_vol[3],
             g_set_chara_vol[4], g_set_chara_vol[5], g_set_chara_vol[6], g_set_chara_vol[7], g_set_font_idx);
     fclose(f);
+    sysdata_sync_display();
 }
 
 static void settings_load(void) {
@@ -2514,6 +2518,66 @@ static size_t g_sysdata_len = SYSDATA_LEN; /* keep longer official padding
     (e.g. 2,064,074-byte savedata.000 from the 2018 巨乳 build = this format
     + 604 zero bytes) intact when loading and writing it back. */
 
+/* Display settings live in the engine state blob ($sys bank, savedata.000
+   offsets 0x100..0x102; official renderer 0x41b240 / 0x4575a0):
+     0x100 = fullscreen flag (0 window, 1 fullscreen)
+     0x101 = resolution group (0 = 4:3 list, 1 = 16:9 list)
+     0x102 = selected mode index inside the active list
+   Keep them mirrored with our SYSTEM-menu variables and the savedata buffer
+   so the official exe reads the same fullscreen/resolution we saved. */
+static void sysdata_sync_display(void) {
+    int grp = g_set_screen_group ? 1 : 0;
+    int idx = grp ? g_set_wsmode : g_set_nsmode;
+    int cnt = grp ? g_wres_n : g_nres_n;
+    if (idx < 0) idx = 0;
+    if (cnt > 0 && idx >= cnt) idx = cnt - 1;
+    vm_var_set(5, 0, g_set_screen_full ? 1 : 0);
+    vm_var_set(5, 1, grp);
+    vm_var_set(5, 2, idx);
+    if (g_sysdata_raw) {
+        g_sysdata_raw[0x100] = (unsigned char)(g_set_screen_full ? 1 : 0);
+        g_sysdata_raw[0x101] = (unsigned char)grp;
+        g_sysdata_raw[0x102] = (unsigned char)idx;
+    }
+}
+
+static void sysdata_apply_display(void) {
+    if (!g_sysdata_raw) return;
+    int full = g_sysdata_raw[0x100] ? 1 : 0;
+    int grp = g_sysdata_raw[0x101] ? 1 : 0;
+    int idx = g_sysdata_raw[0x102];
+    int cnt = grp ? g_wres_n : g_nres_n;
+    if (idx < 0) idx = 0;
+    if (cnt > 0 && idx >= cnt) idx = cnt - 1;
+    g_set_screen_full = full;
+    g_set_screen_group = grp;
+    if (grp) g_set_wsmode = idx;
+    else g_set_nsmode = idx;
+    sysdata_sync_display();
+}
+
+static long long path_mtime_ns(const char *path) {
+    struct stat st;
+    if (!path || stat(path, &st) != 0) return -1;
+#ifdef __linux__
+    return (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#else
+    return (long long)st.st_mtime * 1000000000LL;
+#endif
+}
+
+/* If the official exe (or a newer official save) wrote savedata.000 after our
+   sidecar config, prefer the display state stored in the official save. */
+static int sysdata_display_authoritative(void) {
+    if (!g_sysdata_raw) return 0;
+    char lp[720], sp[720];
+    snprintf(lp, sizeof(lp), "%slune_system.cfg", g_save_dir);
+    slot_paths(0, sp, sizeof(sp), NULL, 0);
+    long long lm = path_mtime_ns(lp);
+    long long sm = path_mtime_ns(sp);
+    return lm < 0 || (sm >= 0 && sm > lm);
+}
+
 static void sysdata_load(void) {
     char path[720];
     slot_paths(0, path, sizeof(path), NULL, 0);
@@ -2554,6 +2618,7 @@ static void sysdata_save(void) {
         for (size_t i = 0; i < nd; i++)
             g_sysdata_raw[g_sysdata_defs[i].off] = g_sysdata_defs[i].val;
     }
+    sysdata_sync_display();
     unsigned char *buf = g_sysdata_raw;
     for (int i = 0; i < 256; i++) buf[i] = (unsigned char)vm_var_get(4, i);
     for (int i = 0; i < 256; i++) buf[0x100 + i] = (unsigned char)vm_var_get(5, i);
@@ -4622,6 +4687,12 @@ int main(int argc, char **argv) {
     if (!load_fonts()) { fprintf(stderr, "no CJK font\n"); return 1; }
     if (!vm_init(pac)) { fprintf(stderr, "vm_init failed\n"); return 1; }
     sysdata_load();
+    if (sysdata_display_authoritative()) {
+        sysdata_apply_display();
+        display_apply();
+    } else {
+        sysdata_sync_display();
+    }
     sync_user_cfg();
     { const char *sw = getenv("SIM_WIN_STYLE"); if (sw && *sw) vm_set_win_style(atoi(sw)); }
     vm_set_info_cb(push_toast);

@@ -1287,3 +1287,25 @@ EXTRA 属于全屏自定义 UI：EXTRA 菜单（脚本 `view` 的 EV_MENU）、C
 - 差分 CG 轮：`90_01_opening` 选 0「スキップしない」→ `00_02` 选 0「给埃菲露迪斯射满精液」→ `00_07` 选 0「默默地看着」→ `01_00`/`02_02` 选 1「射在脸上」→ 继续主线；解锁 `fm_002_0025..28`、`fm_021_0009/0026..28/0031`、`fm_023_0010..13`。
 - 结果：`lune_seen.dat` 与 `savedata.000` 均为 CG **1632/1632**、HSC **80/80**；EXTRA CG GALLERY 显示达成率 **100%**（5 页缩略图全部可选），MEMORY 80 个回想全部可见，MUSIC GALLERY 18 曲正常。保留存档与截图位于 `saves/jv_saimin/`。
 - 回归：旧作与 2018《ようこそ》标题菜单仍 `visible=5/6` 正常构建等待，无脚本缺失。
+
+## savedata.000 全屏/分辨率字段与官方 exe 互通 (v3.41)
+
+- 官方引擎把窗口显示设置存在系统存档状态区 `$sys` bank 开头（`savedata.000` 文件偏移
+  `0x100..0x102`，对应引擎结构 `+0x5a6bae..0x5a6bb0`，官方渲染/切模式代码
+  `0x41b240` / `0x4575a0`）：
+  - `0x100` = 全屏标志（`0` 窗口 / `1` 全屏）；
+  - `0x101` = 分辨率组（`0` = 4:3 normal 列表 / `1` = 16:9 wide 列表）；
+  - `0x102` = 当前组内所选模式下标（`DEF_WINDOW_N_STAT%02d` / `DEF_WINDOW_W_STAT%02d`）。
+- 之前模拟器只把 `SCREEN_FULL` / `SCREEN_GROUP` / `NS_MODE` / `WS_MODE` 写进自己的
+  `lune_system.cfg`，`savedata.000[0x100..0x102]` 始终保持模板旧值，官方 exe 读我们的
+  存档时看不到修改后的全屏/分辨率。
+- `main.c` 新增 `sysdata_sync_display()` / `sysdata_apply_display()`：
+  - `settings_save()` 与 `sysdata_save()` 都把当前显示设置同步进 `$sys[0..2]` 及
+    `g_sysdata_raw[0x100..0x102]`，退出落盘后官方 exe 读取即得到相同的全屏/分辨率；
+  - 启动时若 `savedata.000` 比 `lune_system.cfg` 更新（或没有 sidecar cfg），则反向读取
+    `0x100..0x102` 并重新 `display_apply()`，官方 exe 修改过的显示设置也能回到模拟器。
+- 实测（`SDL_AUDIODRIVER=dummy` + `SIM_SAVE_DIR` + `SIM_QUIT_ON=start`）：
+  - 配置 `SCREEN_FULL=0, SCREEN_GROUP=0, NS_MODE=1` 退出后 `savedata.000` 字节
+    `010102` → `000001`；
+  - 反向把 `savedata.000` 设为 `00 01 00`（窗口/wide/idx0）且比 cfg 新，启动日志显示
+    `[display] mode=window group=wide idx=0 res=960x540 fullscreen=0`。
