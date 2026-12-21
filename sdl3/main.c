@@ -4991,6 +4991,7 @@ int main(int argc, char **argv) {
                     }
                     else if (have && ev.type == EV_CHOICE) want_choice = sel;
                     else if (have && ev.type == EV_MENU) want_menu = sel;
+                    else if (have && ev.type == EV_WAIT && g_before_title) want_advance = 1;
                 }
             }
             if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
@@ -5143,6 +5144,12 @@ int main(int argc, char **argv) {
                     skip_mode = 0;
                     if (!g_txt_done) g_txt_force_full = 1;
                     else want_advance = 1;
+                }
+                else if (have && ev.type == EV_WAIT && e.button.button == SDL_BUTTON_LEFT &&
+                         g_before_title) {
+                    /* Startup info/attention/logo/brand screens: the official
+                       exe lets a left click pass the remaining wait early. */
+                    want_advance = 1;
                 }
                 else if (have && ev.type == EV_CHOICE) {
                     for (int i = 0; i < g_n_choice_rects; i++) {

@@ -1320,3 +1320,15 @@ EXTRA 属于全屏自定义 UI：EXTRA 菜单（脚本 `view` 的 EV_MENU）、C
     `010102` → `000001`；
   - 反向把 `savedata.000` 设为 `00 01 00`（窗口/wide/idx0）且比 cfg 新，启动日志显示
     `[display] mode=window group=wide idx=0 res=960x540 fullscreen=0`。
+
+## 开头 info/attention 界面点击加速 (v3.42)
+
+- 原版在标题前信息页（`start` 的 `attention` 6 秒、`logo` 1 秒、`brand_call` 4 秒，以及
+  `start_title` 的 1 秒标题入场）等待期间允许点击提前通过。
+- 主循环此前 `EV_WAIT` 仅等待 `g_wait_until` 或 SKIP，点击无响应；现对 `g_before_title`
+  期间左键点击/空格/回车设置 `want_advance` 立即结束当前等待（标题出现后不再生效，避免
+  跳过游戏内正常定时等待/演出）。
+- 实测（无 `SIM_NOWAIT`，`SIM_INPUT` 在 200/800/1300/1800ms 点击中心）：
+  155ms `attention WAIT 6000` → 204ms 点击跳过 → `logo WAIT 1000` → 800ms 点击跳过 →
+  `start WAIT 4000` → 1303ms 点击跳过 → `start_title WAIT 1000` → 1801ms 点击跳过 →
+  1806ms `EV_MENU script=start nopts=5`，约 1.8 秒进入标题（原本约 12 秒）。
