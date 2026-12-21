@@ -1183,3 +1183,18 @@ SYSTEM 设定「ウィンドウ」页 4 行滑块里，第 1 行不透明度已�
   5.5s 仅右下角少量残留，6.0s 完全变为新地图无残留；QLOAD 路径日志同样
   `[loadtrans] start dur=5800ms`。日志：`[loadtrans] captured pre-load frame 1280x720` /
   `[loadtrans] start dur=5800ms`。
+
+## 修复标题界面读档后标题残留遮挡 (v3.35)
+
+从标题画面 LOAD `savedata.001`（地图存档）时，读档脚本/音效/背景均已恢复
+（`[off] restore ... bg=BG0100_g`、BGM06 播放、`[blend] BG0100_g set=1`），
+但 `g_menu_base/g_menu_button/g_menu_bg` 仍是标题界面留下的 `title2/title3_on`；
+`vm_official_restore()` 只调 `vm_menu_clear()` 清空 items，未重置菜单外观，
+随后 `draw_script_menu()` 仍把 `title2` 全屏底图 + 标题按钮画在地图之上
+（标题的旧菜单命中表 `g_ti_n` 也未清），因此看起来“只有声音切过去了”。
+
+修复：`vm_official_restore()` 在 `vm_menu_clear()` 后重置
+`g_menu_base="2_Select_base"`、`g_menu_button="2_Select_button"`、
+`g_menu_bg[0]=0`、`g_ti_n=0`。实测同一套真实点击时序（标题→LOAD→槽1，
+读取 `savedata.001`）：1.9s 方块转场左上角已露出地图，4.9s 仅右下角残留，
+7.9s 完整地图 HUD，标题无残留。

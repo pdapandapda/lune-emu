@@ -3387,6 +3387,15 @@ int vm_official_restore(const unsigned char *buf, uint32_t len,
     g_shake_strength = 0;
     g_char_n = 0; g_ti_n = 0;
     vm_menu_clear();
+    /* stale script-menu presentation state from the previous scene must not
+       survive a load: e.g. loading a map save from the title screen left
+       g_menu_base="title2" so draw_script_menu() painted the full-screen
+       title over the restored background.  Official restores menu state from
+       defaults (or the script re-declares it after the restored ip). */
+    snprintf(g_menu_base, sizeof(g_menu_base), "%s", "2_Select_base");
+    snprintf(g_menu_button, sizeof(g_menu_button), "%s", "2_Select_button");
+    g_menu_bg[0] = 0;
+    g_ti_n = 0;
     anim_clear();
     {
         /* chunk5 15 groups x 30 records x 41 bytes: groups 5..14 hold
