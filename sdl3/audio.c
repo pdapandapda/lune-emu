@@ -1,4 +1,5 @@
 #include "audio.h"
+#include "patch.h"
 #include <SDL3/SDL.h>
 #include <vorbis/vorbisfile.h>
 #include <stdio.h>
@@ -679,16 +680,13 @@ int audio_init(const char *srp_pac_path) {
     g_trace = getenv("SIM_TRACE") != NULL;
     g_stat = getenv("SIM_AUDIO_STAT") != NULL;
     { const char *dp = getenv("SIM_AUDIO_DUMP"); if (dp && *dp) g_dump = fopen(dp, "wb"); }
-    char dir[512];
-    snprintf(dir, sizeof(dir), "%s", srp_pac_path ? srp_pac_path : "");
-    char *slash = strrchr(dir, '/');
-    if (slash) slash[1] = 0; else dir[0] = 0;
-    char path[600];
-    snprintf(path, sizeof(path), "%smus.pac", dir);   pac_open(&g_mus, path);
-    snprintf(path, sizeof(path), "%sse.pac", dir);    pac_open(&g_se, path);
-    snprintf(path, sizeof(path), "%ssse.pac", dir);   pac_open(&g_sse, path);
-    snprintf(path, sizeof(path), "%svic.pac", dir);   pac_open(&g_vic, path);
-    snprintf(path, sizeof(path), "%svic_2.pac", dir); pac_open(&g_vic2, path);
+    (void)srp_pac_path;
+    char path[1200];
+    if (patch_resolve("mus.pac", path, sizeof(path))) pac_open(&g_mus, path);
+    if (patch_resolve("se.pac", path, sizeof(path))) pac_open(&g_se, path);
+    if (patch_resolve("sse.pac", path, sizeof(path))) pac_open(&g_sse, path);
+    if (patch_resolve("vic.pac", path, sizeof(path))) pac_open(&g_vic, path);
+    if (patch_resolve("vic_2.pac", path, sizeof(path))) pac_open(&g_vic2, path);
     if (g_trace) {
         fprintf(stderr, "[audio] pacs mus=%d se=%d sse=%d vic=%d vic2=%d\n",
                 g_mus.valid, g_se.valid, g_sse.valid, g_vic.valid, g_vic2.valid);

@@ -127,6 +127,7 @@ int  vm_official_restore(const unsigned char *buf, uint32_t len, char *bgm, size
 int  vm_official_fill(unsigned char *buf, uint32_t len, const char *bgm);
 int  vm_cp932_to_utf8(const unsigned char *src, int n, char *dst, size_t dsz);
 int  vm_get_macro_text(const char *name, char *out, size_t outsz);
+const uint8_t *vm_script_entry(const char *name, uint32_t *size);
 int  vm_utf8_to_cp932(const char *src, char *dst, size_t dsz);
 const char *vm_player_name(int idx);
 const char *vm_player_default_name(int idx);

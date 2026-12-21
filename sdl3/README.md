@@ -1363,3 +1363,33 @@ EXTRA 属于全屏自定义 UI：EXTRA 菜单（脚本 `view` 的 EV_MENU）、C
     flags=1,1；`SIM_NAME="夜空,星"` 同样写入；
   - 使用该 savedata 运行 `N0_0010_010`：`＄α先生` → `夜空先生`、speaker `＄β` → `星`；
     非法半角 `A` 确认时停留弹窗并显示两行红色错误提示。
+
+## 资源 patch 覆盖与汉化 exe 内嵌资源提取 (v3.44)
+
+- `冥刻学園受胎偏_chs_gpt3.5.exe` 是在原版 exe 外套 Enigma Virtual Box，`.enigma1` 中
+  内嵌了 `%DEFAULT FOLDER%\srp_2.pac`（2,738,039 字节，362 条目，含 337 个汉化脚本与
+  汉化配置尾部，另增 `_vulgarword`/`[VULGARWORD]`）。原版代码本身未改：引擎允许多个
+  脚本归档 `srp.pac`、`srp_2.pac` … `srp_10.pac`。
+- 新增 `extract_evb.py`：解析 PE `.enigma1/.enigma2` 中的 EVB 文件记录，将内嵌资源按
+  原文件名提取到 exe 同目录 `patch/`（本次已生成 `冥刻学園受胎偏/patch/srp_2.pac`）。
+- 新增 `sdl3/patch.c/.h` 资源覆盖解析：
+  - `patch_init(pac)` 取 pac 所在目录为游戏目录，`<game>/patch/<name>` 始终优先于
+    `<game>/<name>`；无 patch 同名文件则使用原文件（支持大小写不敏感回退）。
+  - `patch_resolve()` 用于脚本归档、图形 `Agrd/Bgrd/Cgrd/Dgrd/grd_2.pac` 与音频
+    `mus/se/sse/vic/vic_2.pac`，因此 `patch/<同名.pac>` 可直接整体替换官方归档。
+  - `patch_config_source()` 按 `srp_10..srp_2 -> srp.pac` 从高优先级归档中选择带
+    `[GAMESYSTEM]` 配置尾部的包作为 `cfg_init()` 数据源。
+- `engine.c`：`vm_init()` 不再只载单个 `srp.pac`，而是按 `srp.pac` + `srp_2..srp_10`
+  顺序合并归档索引；同名脚本条目由高编号归档（含 patch 同名归档）覆盖低编号归档，
+  缺失脚本仍可从基础包回退。`PacEnt` 改为存数据指针，新增 `vm_script_entry()` 供
+  `grpimg.c` 的 `_filemacro`/`_charafilemacro` 读取合并后的条目；`vm_get_macro_text()`
+  同步走合并索引。
+- `main.c`：启动先 `patch_init(pac)`，用 `patch_config_source()` 路径调用 `cfg_init()`。
+- 实测：
+  - 有 `patch/srp_2.pac`：日志 `config source: .../patch/srp_2.pac`，
+    `loaded script archive .../srp.pac (361 entries)` +
+    `.../patch/srp_2.pac (362 entries)`；`N0_0010_010` 首句显示
+    「当我醒来时，发现自己在一个陌生的地方。」，截图中文渲染正常；标题 `start` 流程正常。
+  - 移走 `patch/srp_2.pac`（空 `patch/`）：仅加载 `srp.pac (361)`、配置源 `srp.pac`，
+    同一脚本显示日文原句「目覚めた僕がいたのは、見慣れない場所だった。」，确认无 patch
+    内容时不替换。

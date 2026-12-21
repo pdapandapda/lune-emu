@@ -3,6 +3,7 @@
 #include "engine.h"
 #include "ui_assets.h"
 #include "cfg.h"
+#include "patch.h"
 #include "audio.h"
 #include "debug.h"
 #include "official_tmpl.inc"
@@ -5042,7 +5043,13 @@ int main(int argc, char **argv) {
                                     SDL_TEXTUREACCESS_TARGET, WIN_W, WIN_H);
     if (!g_frame_tex) { fprintf(stderr, "frame target failed\n"); return 1; }
     if (!TTF_Init()) return 1;
-    if (!cfg_init(pac)) { fprintf(stderr, "config trailer not found in %s\n", pac); return 1; }
+    patch_init(pac);
+    char cfg_src[1200];
+    if (!patch_config_source(cfg_src, sizeof(cfg_src)))
+        snprintf(cfg_src, sizeof(cfg_src), "%s", pac);
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[patch] config source: %s\n", cfg_src);
+    if (!cfg_init(cfg_src)) { fprintf(stderr, "config trailer not found in %s\n", cfg_src); return 1; }
     load_system_cfg();
     load_menu_cfg();
     init_save_dir(pac);

@@ -1,5 +1,6 @@
 #include "engine.h"
 #include "cfg.h"
+#include "patch.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,13 +22,20 @@ static uint8_t nibswap(uint8_t b) {
 
 typedef struct {
     char name[64];
-    uint32_t off, size;
+    const uint8_t *data;
+    uint32_t size;
 } PacEnt;
 
-static uint8_t *g_pac;
-static size_t g_pac_len;
+/* Script archives are layered: srp.pac first, then optional srp_2.pac ..
+   srp_10.pac (patch/ archive takes priority over the same-named game file).
+   Entries from later archives override same-named entries from earlier ones. */
+#define PAC_MAX_ARCS 12
+static uint8_t *g_pac_bufs[PAC_MAX_ARCS];
+static int g_npac_bufs;
 static PacEnt *g_ents;
 static int g_nents;
+static int g_ents_cap;
+static int ci_eq(const char *a, const char *b);
 static iconv_t g_icd = (iconv_t)-1;
 static iconv_t g_icd_gbk = (iconv_t)-1;
 
@@ -629,40 +637,74 @@ static void info(const char *msg) {
     if (g_info_cb) g_info_cb(msg);
 }
 
-int vm_init(const char *pac_path) {
-    if (pac_path) { snprintf(g_pac_path, sizeof(g_pac_path), "%s", pac_path); }
-    FILE *f = fopen(pac_path, "rb");
-    if (!f) { perror("open pac"); return 0; }
+static int pac_add_archive(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
-    g_pac = (uint8_t *)malloc((size_t)sz);
-    if (!g_pac) { fclose(f); return 0; }
-    if (fread(g_pac, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); return 0; }
+    if (sz < 7) { fclose(f); return 0; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return 0; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(buf); return 0; }
     fclose(f);
-    g_pac_len = (size_t)sz;
-
-    g_nents = rd16(g_pac);
-    int namelen = g_pac[2];
-    uint32_t data_off = rd32(g_pac + 3);
-    /* entry layout is [name: namelen][rel u32][z u32][size u32]; the name
-       field width varies between engine builds (16 in 2016, 17 in 2018) */
-    if (namelen <= 0 || namelen > 64) { fprintf(stderr, "[pac] bad namelen %d\n", namelen); return 0; }
+    int cnt = rd16(buf);
+    int namelen = buf[2];
+    uint32_t data_off = rd32(buf + 3);
+    if (namelen <= 0 || namelen > 64) {
+        fprintf(stderr, "[pac] bad namelen %d in %s\n", namelen, path);
+        free(buf); return 0;
+    }
     size_t estride = (size_t)namelen + 12;
-    if (7 + (size_t)g_nents * estride > g_pac_len) {
-        fprintf(stderr, "[pac] truncated index\n"); return 0;
+    if (cnt <= 0 || 7 + (size_t)cnt * estride > (size_t)sz) {
+        fprintf(stderr, "[pac] truncated index in %s\n", path);
+        free(buf); return 0;
     }
-    g_ents = (PacEnt *)calloc((size_t)g_nents, sizeof(PacEnt));
-    if (!g_ents) return 0;
-    for (int i = 0; i < g_nents; i++) {
-        const uint8_t *e = g_pac + 7 + (size_t)i * estride;
+    if (g_npac_bufs >= PAC_MAX_ARCS) { free(buf); return 0; }
+    g_pac_bufs[g_npac_bufs++] = buf;
+    for (int i = 0; i < cnt; i++) {
+        const uint8_t *e = buf + 7 + (size_t)i * estride;
+        char nm[64];
         int cn = namelen < 63 ? namelen : 63;
-        memcpy(g_ents[i].name, e, (size_t)cn);
-        g_ents[i].name[cn] = 0;
+        memcpy(nm, e, (size_t)cn); nm[cn] = 0;
         uint32_t rel = rd32(e + namelen);
-        g_ents[i].off = data_off + rel;
-        g_ents[i].size = rd32(e + namelen + 8);
+        uint32_t dsz = rd32(e + namelen + 8);
+        if ((uint64_t)data_off + rel + dsz > (uint64_t)sz) continue;
+        int at = -1;
+        for (int j = 0; j < g_nents; j++)
+            if (ci_eq(g_ents[j].name, nm)) { at = j; break; }
+        if (at < 0) {
+            if (g_nents >= g_ents_cap) {
+                int nc = g_ents_cap ? g_ents_cap * 2 : 512;
+                PacEnt *ne = (PacEnt *)realloc(g_ents, (size_t)nc * sizeof(PacEnt));
+                if (!ne) { free(buf); g_pac_bufs[--g_npac_bufs] = NULL; return 0; }
+                g_ents = ne; g_ents_cap = nc;
+            }
+            at = g_nents++;
+            memset(&g_ents[at], 0, sizeof(PacEnt));
+            snprintf(g_ents[at].name, sizeof(g_ents[at].name), "%s", nm);
+        }
+        g_ents[at].data = buf + data_off + rel;
+        g_ents[at].size = dsz;
     }
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[patch] loaded script archive %s (%d entries)\n", path, cnt);
+    return 1;
+}
+
+int vm_init(const char *pac_path) {
+    if (pac_path) { snprintf(g_pac_path, sizeof(g_pac_path), "%s", pac_path); }
+    patch_init(pac_path);
+    g_nents = 0; g_ents_cap = 0; g_npac_bufs = 0;
+    char name[32], path[1200];
+    int loaded = 0;
+    for (int n = 0; n <= 10; n++) {
+        if (n == 0) snprintf(name, sizeof(name), "srp.pac");
+        else snprintf(name, sizeof(name), "srp_%d.pac", n);
+        if (!patch_resolve(name, path, sizeof(path))) continue;
+        if (pac_add_archive(path)) loaded++;
+    }
+    if (!loaded) { perror("open pac"); return 0; }
     g_icd = iconv_open("UTF-8", "CP932");
     if (g_icd == (iconv_t)-1) { perror("iconv"); return 0; }
     g_icd_gbk = iconv_open("UTF-8", "GBK");
@@ -714,6 +756,13 @@ static int find_ent(const char *name) {
     for (int i = 0; i < g_nents; i++)
         if (ci_eq(g_ents[i].name, name)) return i;
     return -1;
+}
+
+const uint8_t *vm_script_entry(const char *name, uint32_t *size) {
+    int ei = find_ent(name);
+    if (ei < 0) return NULL;
+    if (size) *size = g_ents[ei].size;
+    return g_ents[ei].data;
 }
 
 static void swap_into(const uint8_t *src, uint32_t n, uint8_t *dst) {
@@ -792,7 +841,7 @@ static Script *load_script(const char *name) {
     Script *sc = &g_scripts[g_nscripts++];
     memset(sc, 0, sizeof(*sc));
     snprintf(sc->name, sizeof(sc->name), "%s", name);
-    const uint8_t *raw = g_pac + g_ents[ei].off;
+    const uint8_t *raw = g_ents[ei].data;
     uint32_t size = g_ents[ei].size;
     int cap = 256, n = 0;
     Ins *ins = (Ins *)malloc((size_t)cap * sizeof(Ins));
@@ -3439,7 +3488,7 @@ int vm_get_macro_text(const char *name, char *out, size_t outsz) {
     out[0] = 0;
     int ei = find_ent(name);
     if (ei < 0) return 0;
-    const uint8_t *raw = g_pac + g_ents[ei].off;
+    const uint8_t *raw = g_ents[ei].data;
     uint32_t size = g_ents[ei].size, p = 0;
     size_t o = 0;
     while (p + 2 <= size) {

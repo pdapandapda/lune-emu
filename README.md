@@ -23,6 +23,7 @@
 - **存档互通**：42,631 字节槽位存档、24-bit BMP 缩略图及 2,063,470 字节系统档 `savedata.000` 均可与官方 exe 双向读写。
 - **当前状态**：旧作（2016 引擎）主流程、教程、地图、道具、战斗、EXTRA、存读档，以及 2018 新作开场与主要流程均已验证；三作脚本中实际出现的 **91** 个 opcode 已全部完整实现，详见下方全表。
 - **界面还原**：轮盘、画廊、CHARACTER VIEWER、MUSIC GALLERY、STORY FLOW、SYSTEM 设置、确认对话框、开头名字输入（`名前の入力`）、已读文本变色、全裸模式、文本速度/语音等待等均已接入；`＄α`～`＄ε` 按当前玩家名（`PLAYER_NAME01..05`）动态替换。
+- **资源 patch 覆盖**：游戏目录下 `patch/` 中的同名文件优先于原文件生效（脚本归档 `srp_2..srp_10` 按序叠加覆盖同名脚本，图形/音频 `*.pac` 同名替换），`patch/` 为空或无对应文件时保持原版资源不变。`extract_evb.py` 可从 Enigma Virtual Box 打包的汉化 exe 提取内嵌文件到 `patch/`。
 
 ## 构建
 
@@ -51,6 +52,12 @@ cd sdl3
 | `SIM_SHOT=out.bmp` | 延时保存一帧并退出 |
 | `SIM_SAVE_DIR=dir` | 指定存档目录 |
 | `SIM_DEBUG=1` | 启用调试日志 |
+
+游戏目录下的 `patch/` 是可选的资源覆盖目录：运行时优先读取 `patch/<同名文件>`，不存在则回退游戏目录原文件。脚本归档会按 `srp.pac`、`srp_2.pac` … `srp_10.pac` 顺序叠加（后者同名脚本覆盖前者），图形/音频 pac 也优先取 `patch/` 同名文件。汉化 exe 内嵌的 `srp_2.pac` 可用下列脚本提取：
+
+```bash
+python3 extract_evb.py /path/to/汉化版.exe   # 默认输出到 exe 同目录 patch/
+```
 
 完整环境变量与测试钩子见 [sdl3/README.md](sdl3/README.md)。
 
@@ -253,10 +260,12 @@ sdl3/                  C 引擎 + SDL3 前端源码、Makefile、详细开发记
   main.c               SDL3 渲染、输入、菜单/存读档/状态界面、调试注入
   audio.c              mus.pac / se / sse / vic(vic_2) 播放与混音
   grpimg.c ui_assets.c Agrd/Bgrd 图像解码与 UI 资产
-  cfg.c                srp.pac 尾部配置解析
+  cfg.c                srp 归档尾部配置解析（patch/高优先级归档优先）
+  patch.c              游戏目录 patch/ 资源覆盖解析与脚本归档定位
   debug.c              输入注入与日志
 REPORT.md              逆向分析总报告（引擎、图像、布局、存档格式）
 sdl3/README.md         按版本累积的详细实现记录与验证日志
+extract_evb.py        提取 Enigma Virtual Box 打包 exe 内嵌资源到 patch/
 unpack_srp.py          srp.pac 脚本解包与反汇编导出
 pe_util.py vm.py ...   逆向辅助脚本（exe 地址映射、VM 试验、资源探测等）
 ```
@@ -270,6 +279,7 @@ pe_util.py vm.py ...   逆向辅助脚本（exe 地址映射、VM 试验、资�
 - 旧作教程（地图 HUD、精力槽补间、道具使用）、EXTRA 画廊、状态/侵蚀度界面、标题与结局流程均经实机/录像对照验证。
 - 2018 作《ようこそスケベエルフの森へ》开场与主要流程、STORY FLOW 节点解锁/重播验证通过。
 - 2018 作《巨乳エルフ母娘催眠》按攻略走通全部 6 个结局，保留存档位于 `saves/jv_saimin/`；最终 CG 1632/1632、HSC 80/80、EXTRA 100%。
+- 资源 patch：提取汉化 exe 内嵌 `srp_2.pac` 到游戏目录 `patch/` 后，`N0_0010_010` 加载顺序为 `srp.pac(361)` + `patch/srp_2.pac(362)`、配置源取 `patch/srp_2.pac`，对白显示正常简体中文；清空 `patch/` 后回退原 `srp.pac` 并显示日文原文。
 
 ## 开发记录
 

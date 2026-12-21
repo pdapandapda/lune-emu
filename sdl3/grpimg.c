@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "patch.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,7 +7,7 @@
 #include <strings.h>
 
 typedef struct { char name[64]; uint32_t off, size; } GrpEnt;
-typedef struct { char path[600]; GrpEnt *ge; int n; } GrpPac;
+typedef struct { char path[1200]; GrpEnt *ge; int n; } GrpPac;
 static GrpPac g_pacs[8];
 static int g_npacs;
 static void load_chara_macro(const char *srp_path);
@@ -77,22 +78,14 @@ static int add_pac(const char *path) {
 }
 
 int ui_init(const char *srp_path) {
-    char dir[600] = "";
-    const char *slash = strrchr(srp_path, '/');
-    if (slash) {
-        size_t n = (size_t)(slash - srp_path + 1);
-        if (n >= sizeof(dir)) n = sizeof(dir) - 1;
-        memcpy(dir, srp_path, n);
-        dir[n] = 0;
-    }
+    (void)srp_path;
     const char *names[] = { "Agrd.pac", "Bgrd.pac", "Cgrd.pac", "Dgrd.pac", "grd_2.pac", NULL };
     for (int i = 0; names[i]; i++) {
-        char path[640];
-        snprintf(path, sizeof(path), "%s%s", dir, names[i]);
-        add_pac(path);
+        char path[1200];
+        if (patch_resolve(names[i], path, sizeof(path))) add_pac(path);
     }
-    load_chara_macro(srp_path);
-    load_file_macro(srp_path);
+    load_chara_macro(NULL);
+    load_file_macro(NULL);
     return g_npacs > 0;
 }
 
@@ -311,37 +304,10 @@ static void add_cmap_line(const char *t) {
 }
 
 static void load_macro_entry(const char *srp_path, const char *want, CMap **tab, int *tab_n, int maxn) {
-    FILE *f = fopen(srp_path, "rb");
-    if (!f) return;
-    uint8_t h[7];
-    if (fread(h, 1, 7, f) != 7) { fclose(f); return; }
-    int cnt = r16(h), nl = h[2];
-    uint32_t data_off = r32(h + 3);
-    uint8_t *idx = (uint8_t *)malloc((size_t)cnt * (nl + 12));
-    if (!idx) { fclose(f); return; }
-    if (fread(idx, 1, (size_t)cnt * (nl + 12), f) != (size_t)cnt * (nl + 12)) {
-        free(idx); fclose(f); return;
-    }
-    uint32_t off = 0, size = 0;
-    for (int i = 0; i < cnt; i++) {
-        const uint8_t *e = idx + (size_t)i * (nl + 12);
-        char nm[64] = {0};
-        int k = 0;
-        while (k < nl && k < 63 && e[k]) { nm[k] = (char)e[k]; k++; }
-        if (strcmp(nm, want) == 0) {
-            off = data_off + r32(e + nl);
-            size = r32(e + nl + 8);
-            break;
-        }
-    }
-    free(idx);
-    if (!size) { fclose(f); return; }
-    uint8_t *b = (uint8_t *)malloc(size);
-    if (!b) { fclose(f); return; }
-    fseek(f, (long)off, SEEK_SET);
-    size_t got = fread(b, 1, size, f);
-    fclose(f);
-    if (got != size) { free(b); return; }
+    (void)srp_path;
+    uint32_t size = 0;
+    const uint8_t *b = vm_script_entry(want, &size);
+    if (!b || size == 0) return;
     uint32_t p = 0;
     while (p + 2 <= size) {
         int ln = (int)r16(b + p);
@@ -373,9 +339,7 @@ static void load_macro_entry(const char *srp_path, const char *want, CMap **tab,
         }
         p += (uint32_t)ln;
     }
-    free(b);
 }
-
 static void load_chara_macro(const char *srp_path) {
     load_macro_entry(srp_path, "_charafilemacro", &g_cmap_ptr, &g_cmap_n, CMAP_MAX);
 }
