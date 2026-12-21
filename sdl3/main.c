@@ -6,6 +6,7 @@
 #include "audio.h"
 #include "debug.h"
 #include "official_tmpl.inc"
+#include "sysdata_tmpl.inc"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -2204,6 +2205,60 @@ static void inherit_path(int slot, char *dat, size_t dn) {
     if (dat && dn) snprintf(dat, dn, "%sinheritdata.%03d", g_save_dir, slot);
 }
 
+/* ---- official system save (savedata.000, 2,063,470 bytes) ----
+   Raw dump of the engine's persistent flag/variable object: at file
+   offsets 0x000/0x100/0x200/0x9d0 sit the full $sta[256] / $sys[256] /
+   $hsc[2000] / $cgv[5000] banks (the last two are the CG / scene seen
+   tables), followed by the 2000x1024 read-text bit matrix and the
+   audio/system state blocks B..K.  The official exe reads slot 0 at
+   startup and writes it on shutdown. */
+#define SYSDATA_LEN 2063470u
+static unsigned char *g_sysdata_raw;
+
+static void sysdata_load(void) {
+    char path[720];
+    slot_paths(0, path, sizeof(path), NULL, 0);
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        unsigned char *b = (unsigned char *)malloc(SYSDATA_LEN);
+        if (b && fread(b, 1, SYSDATA_LEN, f) == SYSDATA_LEN) g_sysdata_raw = b;
+        else free(b);
+        fclose(f);
+    }
+    if (g_sysdata_raw) {
+        for (int i = 0; i < 256; i++) vm_var_set(4, i, g_sysdata_raw[i]);
+        for (int i = 0; i < 256; i++) vm_var_set(5, i, g_sysdata_raw[0x100 + i]);
+        vm_seen_load_system(g_sysdata_raw + 0x200, g_sysdata_raw + 0x9d0);
+        if (getenv("SIM_TRACE"))
+            fprintf(stderr, "[sysdata] loaded savedata.000 ($sta/$sys/$hsc/$cgv banks)\n");
+    } else {
+        for (int i = 0; i < 256; i++) vm_var_set(4, i, g_sysdata_def_sta[i]);
+        for (int i = 0; i < 256; i++) vm_var_set(5, i, g_sysdata_def_sys[i]);
+    }
+}
+
+static void sysdata_save(void) {
+    char path[720];
+    slot_paths(0, path, sizeof(path), NULL, 0);
+    if (!g_sysdata_raw) {
+        g_sysdata_raw = (unsigned char *)calloc(1, SYSDATA_LEN);
+        if (!g_sysdata_raw) return;
+        size_t nd = sizeof(g_sysdata_defs) / sizeof(g_sysdata_defs[0]);
+        for (size_t i = 0; i < nd; i++)
+            g_sysdata_raw[g_sysdata_defs[i].off] = g_sysdata_defs[i].val;
+    }
+    unsigned char *buf = g_sysdata_raw;
+    for (int i = 0; i < 256; i++) buf[i] = (unsigned char)vm_var_get(4, i);
+    for (int i = 0; i < 256; i++) buf[0x100 + i] = (unsigned char)vm_var_get(5, i);
+    vm_seen_store_system(buf + 0x200, buf + 0x9d0);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    int ok = fwrite(buf, 1, SYSDATA_LEN, f) == SYSDATA_LEN;
+    fclose(f);
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[sysdata] saved savedata.000 ok=%d\n", ok);
+}
+
 static int wr_u32f(FILE *f, uint32_t v) {
     unsigned char b[4] = { (unsigned char)v, (unsigned char)(v >> 8),
                            (unsigned char)(v >> 16), (unsigned char)(v >> 24) };
@@ -3753,10 +3808,8 @@ static void inject_pump(Uint64 now) {
             inj_push_wheel(ie->a, ie->b);
             break;
         case INJ_QUIT: {
-            SDL_Event q;
-            SDL_zero(q);
-            q.type = SDL_EVENT_QUIT;
-            SDL_PushEvent(&q);
+            /* test-hook quit: bypass the interactive window-close confirm */
+            g_want_exit = 1;
             break;
         }
         default:
@@ -4119,6 +4172,7 @@ int main(int argc, char **argv) {
     load_mapmenu_cfg();
     if (!load_fonts()) { fprintf(stderr, "no CJK font\n"); return 1; }
     if (!vm_init(pac)) { fprintf(stderr, "vm_init failed\n"); return 1; }
+    sysdata_load();
     sync_user_cfg();
     { const char *sw = getenv("SIM_WIN_STYLE"); if (sw && *sw) vm_set_win_style(atoi(sw)); }
     vm_set_info_cb(push_toast);
@@ -5058,6 +5112,7 @@ int main(int argc, char **argv) {
         SDL_RenderPresent(g_ren);
         SDL_Delay(4);
     }
+    sysdata_save();
     audio_shutdown();
     capture_free_all();
     if (g_frame_tex) { SDL_DestroyTexture(g_frame_tex); g_frame_tex = NULL; }

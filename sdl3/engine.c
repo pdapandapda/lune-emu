@@ -158,6 +158,9 @@ static int g_seen_hsc_n;
 static int g_seen_loaded;
 static char g_pac_path[600];
 
+static const int g_vbank_size[7] = { 256, 256, 100, 256, 256, 2000, 5000 };
+static uint8_t g_vars[7][5000];
+
 /* Persist the two seen tables next to the slot saves (lune_seen.dat), so
    EXTRA 100% / individually unlocked CGs and scenes survive a restart. */
 static void seen_path(char *dst, size_t n) {
@@ -243,6 +246,13 @@ static void seen_load(void) {
         if (k > g_seen_cg_n) k = g_seen_cg_n;
         for (int i = 0; i < k; i++) g_seen_cg[i].on = 1;
     }
+    /* The official $hsc[2000] / $cgv[5000] variable banks ARE the seen
+       tables (engine 0x4f8 / 0xcc8); mirror our tables into them so
+       savedata.000 and script variables stay in sync. */
+    memset(g_vars[5], 0, 2000);
+    memset(g_vars[6], 0, 5000);
+    for (int i = 0; i < g_seen_hsc_n && i < 2000; i++) g_vars[5][i] = g_seen_hsc[i].on;
+    for (int i = 0; i < g_seen_cg_n && i < 5000; i++) g_vars[6][i] = g_seen_cg[i].on;
 }
 static int seen_find(SeenEnt *arr, int n, const char *name) {
     if (!name || !name[0]) return -1;
@@ -260,7 +270,11 @@ static int seen_set_cg(const char *name, int on) {
     int i = seen_find(g_seen_cg, g_seen_cg_n, name);
     if (i < 0) return 0;
     int nv = on ? 1 : 0;
-    if (g_seen_cg[i].on != nv) { g_seen_cg[i].on = (unsigned char)nv; seen_save(); }
+    if (g_seen_cg[i].on != nv) {
+        g_seen_cg[i].on = (unsigned char)nv;
+        if (i < 5000) g_vars[6][i] = (uint8_t)nv;
+        seen_save();
+    }
     return 1;
 }
 static int seen_set_hsc(const char *name, int on) {
@@ -268,7 +282,11 @@ static int seen_set_hsc(const char *name, int on) {
     int i = seen_find(g_seen_hsc, g_seen_hsc_n, name);
     if (i < 0) return 0;
     int nv = on ? 1 : 0;
-    if (g_seen_hsc[i].on != nv) { g_seen_hsc[i].on = (unsigned char)nv; seen_save(); }
+    if (g_seen_hsc[i].on != nv) {
+        g_seen_hsc[i].on = (unsigned char)nv;
+        if (i < 2000) g_vars[5][i] = (uint8_t)nv;
+        seen_save();
+    }
     return 1;
 }
 static int seen_get_hsc(const char *name) {
@@ -331,8 +349,6 @@ static char g_menu_miss[64];
 /* semantics from exe: 0x42db80 read, 0x42da90 write (clamp 0..255),   */
 /* 0x42dc60 compare, 0x42dd40 arithmetic assign, 0x42d8e0 clear        */
 /* ------------------------------------------------------------------ */
-static const int g_vbank_size[7] = { 256, 256, 100, 256, 256, 2000, 2000 };
-static uint8_t g_vars[7][2000];
 
 /* ------------------------------------------------------------------ */
 /* G20/0x006e animated sprite layers                                   */
@@ -1522,6 +1538,27 @@ int vm_seen_get(const char *name) {
     i = seen_find(g_seen_hsc, g_seen_hsc_n, name);
     if (i >= 0) return g_seen_hsc[i].on ? 1 : 0;
     return 0;
+}
+/* savedata.000 system-save bridge: copy the seen tables to/from the raw
+   official $hsc[2000] / $cgv[5000] banks. */
+void vm_seen_store_system(unsigned char *hsc, unsigned char *cgv) {
+    seen_load();
+    if (hsc) {
+        for (int i = 0; i < g_seen_hsc_n && i < 2000; i++) g_vars[5][i] = g_seen_hsc[i].on;
+        memcpy(hsc, g_vars[5], 2000);
+    }
+    if (cgv) {
+        for (int i = 0; i < g_seen_cg_n && i < 5000; i++) g_vars[6][i] = g_seen_cg[i].on;
+        memcpy(cgv, g_vars[6], 5000);
+    }
+}
+void vm_seen_load_system(const unsigned char *hsc, const unsigned char *cgv) {
+    seen_load();
+    if (hsc) memcpy(g_vars[5], hsc, 2000);
+    if (cgv) memcpy(g_vars[6], cgv, 5000);
+    for (int i = 0; i < g_seen_hsc_n && i < 2000; i++) g_seen_hsc[i].on = g_vars[5][i] ? 1 : 0;
+    for (int i = 0; i < g_seen_cg_n && i < 5000; i++) g_seen_cg[i].on = g_vars[6][i] ? 1 : 0;
+    seen_save();
 }
 /* 0x42e0e0: fild seen / total * 100.0, fistp with truncation (floor) */
 int vm_cg_percent(void) {
@@ -2945,6 +2982,10 @@ int vm_next(Event *ev) {
                     if (g_seen_hsc[i].on != v) changed = 1;
                     g_seen_hsc[i].on = v;
                 }
+                /* official 0x42e130/0x42e160 clear/fill the full 2000 /
+                   5000 byte banks as well */
+                memset(g_vars[5], v ? 1 : 0, 2000);
+                memset(g_vars[6], v ? 1 : 0, 5000);
                 if (changed) seen_save();
                 if (getenv("SIM_TRACE"))
                     fprintf(stderr, "[seen] all flags = %d (CG=%d HSC=%d)\n",

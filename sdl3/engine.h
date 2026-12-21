@@ -82,6 +82,8 @@ int  vm_hud_rect(int which, int *x, int *y, int *w, int *h);
 int  vm_item_cap_slot(void);
 int  vm_call_script(const char *name);
 int  vm_seen_get(const char *name);
+void vm_seen_store_system(unsigned char *hsc, unsigned char *cgv);
+void vm_seen_load_system(const unsigned char *hsc, const unsigned char *cgv);
 int  vm_cg_percent(void);
 int  vm_cg_seen_total(int *seen, int *total);
 int  vm_rnd_val(void);
