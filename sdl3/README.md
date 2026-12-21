@@ -1118,3 +1118,45 @@ SYSTEM 设定「ウィンドウ」页 4 行滑块里，第 1 行不透明度已�
   实测 2018 脚本 `00_13_02` 第 7 token「……これがチンポ……、男のチンポぉ……！」：
   VULGAR=0 红像素 0/白 955；VULGAR=1 红 286/白 791，画面仅两处「チンポ」变红；
   同目录二次运行叠加已读黄色：红 286/黄 737 正常共存。
+
+## MES_CONFIRM 纠错接入 + 音频 HSE/角色音量/语音效果音/声音测试 (v3.33)
+
+- 纠正 v3.31 审计误读：第 1 页「確認メッセージの表示」4 项标签实际为
+  Save / Load / QuickSave / QuickLoad（不是 EXIT/TITLE）。已按官方语义接入
+  `g_set_mes_confirm[0..3]`：
+  - Save（[0]）：在存档界面点击已有数据的槽位时先弹 `sys_message_base_03`
+    「セーブデータを上書きします。」YES/NO，YES 后执行覆盖并 `slots_reload()`；
+    空槽或关闭开关则直接保存。
+  - Load（[1]）：读档界面点击可用槽位先弹 `sys_message_base_04`「ロードします。」
+    YES/NO，YES 后 `load_slot` 成功再关槽界面；关闭则直接读。
+  - QuickSave（[2]）：快速存档成功后按开关显示 `sys_message_base_06`
+    「クイックセーブしました。」1.2s 通知（居中 y=MES_POS_Y+60），关闭不显示。
+  - QuickLoad（[3]）：快速读档存在数据时按开关弹 base_04 确认，YES 执行快速读档
+    并关闭槽界面；关闭开关直接读。
+  - `confirm_yes` 将保存待执行槽位/动作，主循环事件处理后在局部状态上真正执行；
+    测试 kind 3/4/5 显示对应底图与 YES/NO。
+- 实测日志：QS 通知开/关截图有/无「クイックセーブしました。」；QLOAD 开 → `[confirm] open kind=5`
+  → YES → `load slot=999` + `[load] confirmed slot=999 kind=quick`，关 → 直接 `[save] load slot=999`；
+  槽位 Load 开 → `kind=4` YES → `load slot=1` confirmed；槽位 Save 覆盖 → `kind=3`
+  YES → `savedata.001` 写入 `[slotui] saved slot=1 (confirmed)`。
+
+- 音频设置真实接线：
+  - H音SE 分类：`SEH_E/F/K/I` 对应 S_SOUND_HSE 第 1..4 行（射精/キス・フェラ/愛撫/挿入），
+    `SEH_P/V/T/其他` 对应 S_SOUND_HSE03 第 1..4 行（打ち付け/吐息・鳴き声/器具/その他）。
+    关闭分类在 `se_play` 直接抑制；HSE 通道改用 `g_vol_mul[3]`（H音SE 音量/开关），
+    普通 SE 用 `g_vol_mul[2]`，G30/64 背景语音（c01a_name 等）用 `g_vol_mul[1]`。
+  - 角色音量：`C01..C08` 对应第 5 页 MAYA/KIRIKA/AOI/RIO/REINA/NIJYOU/ERI/MOB 8 行；
+    播放 VOICE（及同前缀背景语音）时按 `CHARA_VOLUME[idx]/100` 乘入该通道。
+  - 语音播放时效果音压低：`S_VP_SOUND_DOWN` 3 行（通常効果音/H系効果音/バックグラウンドボイス）
+    在 `g_voice.active` 时分别乘入普通 SE/HSE/BGV 通道；0=デフォルト（默认 50%），
+    1=カスタム使用 `VP_VOLUME` 百分比。`audio_apply_user_volumes()` 统一把
+    S_SOUND/HSE/HSE03/VOICE_CUT/VP/CHARA_VOLUME 推给音频层，设置改动实时生效。
+  - S_SOUND_CHECK：无最近语音时不再只 toast，改为播放 vic.pac 内置样本
+    `C01a_name`（G30/64 通用音）；有最近语音时仍重播 `g_last_voice`。
+- 实测：脚本 `N0_0130_012` 播 `SEH_I_001`/`SEH_V_08_X01_A`：
+  `HSE_ON=1,1,1,0` → `HSE suppressed cat=3 SEH_I_001`；
+  `HSE03_ON=1,0,1,1` → `HSE suppressed cat=5 SEH_V_08_X01_A`。
+  纯 HSE PCM：HSE 音量 80 → RMS 884.7，0 → RMS 0。
+  `N0_0030_013` 仅语音：CHARA_VOLUME 100 → RMS 3954.9/peak 21306，0 → 0/0。
+  `N0_1001_020` 语音+HSE：VP 行1 custom 0/100 → RMS 0 / 1401.4，デフォルト(50%) → 700.5。
+  无语音历史点击 S_SOUND_CHECK → `[audio] SE C01a_name frames=154122`。

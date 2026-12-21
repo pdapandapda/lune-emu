@@ -240,11 +240,56 @@ static int g_bgm_on;
 static char g_bgm_name[32];
 static float g_bgm_gain = 1.0f;
 static float g_vol_mul[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+static int g_hse_on[8] = {1,1,1,1,1,1,1,1};
+static int g_vp_mode[3] = {0,0,0};      /* 0 = default, 1 = custom volume */
+static int g_vp_vol[3] = {80,80,80};    /* attenuation percent while voice plays */
+static int g_chara_vol[8] = {70,70,70,70,70,70,70,70};
+static const float VP_DEFAULT[3] = {0.50f, 0.50f, 0.50f};
 void audio_set_user_volume(int idx, int vol100) {
     if (idx < 0 || idx > 3) return;
     if (vol100 < 0) vol100 = 0;
     if (vol100 > 100) vol100 = 100;
     g_vol_mul[idx] = (float)vol100 / 100.0f;
+}
+void audio_set_hse_on(const int on[8]) {
+    if (!on) return;
+    for (int i = 0; i < 8; i++) g_hse_on[i] = on[i] ? 1 : 0;
+}
+void audio_set_vp_cfg(const int mode[3], const int vol[3]) {
+    if (mode) for (int i = 0; i < 3; i++) g_vp_mode[i] = mode[i] ? 1 : 0;
+    if (vol) for (int i = 0; i < 3; i++) {
+        int v = vol[i]; if (v < 0) v = 0; if (v > 100) v = 100;
+        g_vp_vol[i] = v;
+    }
+}
+void audio_set_chara_vol(const int vol[8]) {
+    if (!vol) return;
+    for (int i = 0; i < 8; i++) {
+        int v = vol[i]; if (v < 0) v = 0; if (v > 100) v = 100;
+        g_chara_vol[i] = v;
+    }
+}
+static int hse_category(const char *name) {
+    if (!name || (name[0] != 'S' && name[0] != 's') ||
+        (name[1] != 'E' && name[1] != 'e') ||
+        (name[2] != 'H' && name[2] != 'h') || name[3] != '_') return -1;
+    switch (name[4]) {
+    case 'E': case 'e': return 0; /* 射精音 */
+    case 'F': case 'f': return 1; /* キス・フェラ音 */
+    case 'K': case 'k': return 2; /* 愛撫音 */
+    case 'I': case 'i': return 3; /* 挿入音 */
+    case 'P': case 'p': return 4; /* 打ち付け音 */
+    case 'V': case 'v': return 5; /* 吐息・鳴き声 */
+    case 'T': case 't': return 6; /* 器具音 */
+    default: return 7;             /* その他 */
+    }
+}
+static int voice_char_index(const char *name) {
+    if (!name || (name[0] != 'C' && name[0] != 'c')) return -1;
+    if (name[1] < '0' || name[1] > '9' || name[2] < '0' || name[2] > '9') return -1;
+    int n = (name[1] - '0') * 10 + (name[2] - '0');
+    if (n < 1 || n > 8) return -1;
+    return n - 1;
 }
 static const float SE_GAIN = 0.72f, VOICE_GAIN = 0.85f, BGM_BASE = 0.60f;
 
@@ -275,6 +320,8 @@ typedef struct {
     PcmEnt *ce;
     size_t frames, pos;
     int active;
+    int cat;        /* 0 = normal SE, 1 = HSE, 2 = background voice */
+    float extra;    /* per-channel gain (character voice volume etc.) */
 } Chan;
 static Chan g_se_ch[MAX_SE];
 static Chan g_voice;
@@ -441,11 +488,33 @@ static void se_play(const char *name, int is_voice, int generic) {
                 is_voice ? "VOICE" : "SE", name, ce->frames,
                 (double)ce->frames / OUT_RATE, ce->refs > 0 ? " [cached]" : "");
     }
+    int cat = 0;
+    int is_hse = 0;
+    float extra = 1.0f;
+    int ci = voice_char_index(name);
+    if (is_voice) {
+        if (ci >= 0) extra = (float)g_chara_vol[ci] / 100.0f;
+    } else if (generic) {
+        cat = 2; /* background voice (c01a_name / c01a_title / c01a_bland) */
+        if (ci >= 0) extra = (float)g_chara_vol[ci] / 100.0f;
+    } else {
+        int hc = hse_category(name);
+        if (hc >= 0) {
+            if (!g_hse_on[hc]) {
+                if (g_trace) fprintf(stderr, "[audio] HSE suppressed cat=%d %s\n", hc, name);
+                return;
+            }
+            cat = 1;
+            is_hse = 1;
+        }
+    }
+    (void)is_hse;
     ce->refs++;
     if (is_voice) {
         chan_clear(&g_voice);
         g_voice.ce = ce;
-        g_voice.pcm = ce->pcm; g_voice.frames = ce->frames; g_voice.pos = 0; g_voice.active = 1;
+        g_voice.pcm = ce->pcm; g_voice.frames = ce->frames; g_voice.pos = 0;
+        g_voice.active = 1; g_voice.cat = 0; g_voice.extra = extra;
     } else {
         Chan *slot = NULL;
         for (int i = 0; i < MAX_SE; i++) if (!g_se_ch[i].active) { slot = &g_se_ch[i]; break; }
@@ -453,7 +522,8 @@ static void se_play(const char *name, int is_voice, int generic) {
         if (slot->ce) chan_clear(slot);
         else { slot->frames = 0; slot->pos = 0; slot->active = 0; }
         slot->ce = ce;
-        slot->pcm = ce->pcm; slot->frames = ce->frames; slot->pos = 0; slot->active = 1;
+        slot->pcm = ce->pcm; slot->frames = ce->frames; slot->pos = 0;
+        slot->active = 1; slot->cat = cat; slot->extra = extra;
     }
 }
 
@@ -553,8 +623,23 @@ static void mix_frames(int16_t *out, int frames) {
         g_bgm_pos_bytes = pos * 4;
     }
 
-    mix_chan(&g_voice, acc, frames, VOICE_GAIN * g_vol_mul[1]);
-    for (int c = 0; c < MAX_SE; c++) mix_chan(&g_se_ch[c], acc, frames, SE_GAIN * g_vol_mul[2]);
+    mix_chan(&g_voice, acc, frames, VOICE_GAIN * g_vol_mul[1] * g_voice.extra);
+    int voice_on = g_voice.active;
+    for (int c = 0; c < MAX_SE; c++) {
+        Chan *ch = &g_se_ch[c];
+        if (!ch->active) continue;
+        int cat = ch->cat;
+        float g;
+        if (cat == 2) g = VOICE_GAIN * g_vol_mul[1];
+        else if (cat == 1) g = SE_GAIN * g_vol_mul[3];
+        else g = SE_GAIN * g_vol_mul[2];
+        if (voice_on && cat >= 0 && cat < 3) {
+            float duck = (g_vp_mode[cat] == 1) ? (float)g_vp_vol[cat] / 100.0f : VP_DEFAULT[cat];
+            g *= duck;
+        }
+        g *= ch->extra;
+        mix_chan(ch, acc, frames, g);
+    }
 
     for (int i = 0; i < frames * 2; i++) {
         int32_t v = (int32_t)(acc[i] * 0.85);

@@ -12,6 +12,9 @@ const char *audio_bgm_name(void);
 uint64_t audio_bgm_pos_frames(void);
 void audio_restore_bgm(const char *name, uint64_t pos_frames);
 void audio_set_user_volume(int idx, int vol100);
+void audio_set_hse_on(const int on[8]);
+void audio_set_vp_cfg(const int mode[3], const int vol[3]);
+void audio_set_chara_vol(const int vol[8]);
 int  audio_voice_active(void);
 
 #endif

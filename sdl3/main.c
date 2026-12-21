@@ -155,8 +155,13 @@ static int g_want_exit = 0;
 /* official confirmation dialog (sys_message_base_01 = exit,
    sys_message_base_02 = return to title) shown for TITLE/EXIT buttons,
    script G40/0000 (title END) and window-close requests */
-static int g_confirm_kind = 0; /* 0 none, 1 exit, 2 title */
+static int g_confirm_kind = 0; /* 1 exit, 2 title, 3 save overwrite, 4 load, 5 quick load */
 static int g_confirm_press = -1;
+static int g_confirm_slot;
+static int g_confirm_action;   /* 0 none, 1 save, 2 load, 3 quick load (applied after YES) */
+static int g_pending_action, g_pending_slot;
+static int g_sysnotice_kind;   /* 6 = quick-save message */
+static Uint64 g_sysnotice_until;
 static void confirm_open(int kind);
 static void confirm_no(void);
 static void confirm_yes(void);
@@ -1863,6 +1868,11 @@ static void audio_apply_user_volumes(void) {
     audio_set_user_volume(1, g_set_snd_on[1] ? g_set_sound_volume[1] : 0);
     audio_set_user_volume(2, g_set_snd_on[2] ? g_set_sound_volume[2] : 0);
     audio_set_user_volume(3, g_set_snd_on[3] ? g_set_sound_volume[3] : 0);
+    int hse[8] = { g_set_hse_on[0], g_set_hse_on[1], g_set_hse_on[2], g_set_hse_on[3],
+                   g_set_hse03_on[0], g_set_hse03_on[1], g_set_hse03_on[2], g_set_hse03_on[3] };
+    audio_set_hse_on(hse);
+    audio_set_vp_cfg(g_set_vp_snd, g_set_vp_vol);
+    audio_set_chara_vol(g_set_chara_vol);
 }
 
 static int setting_slider_rows(const char *part) {
@@ -2009,8 +2019,13 @@ static void system_activate(const SysHit *h) {
         return;
     }
     if (!strcmp(p, "S_SOUND_CHECK")) {
-        if (g_last_voice[0]) audio_on_sound(SND_VOICE_PLAY, g_last_voice, 0);
-        else push_toast("voice test: no voice yet");
+        if (g_last_voice[0]) {
+            audio_on_sound(SND_VOICE_PLAY, g_last_voice, 0);
+        } else {
+            /* built-in character voice sample (vic.pac C01a_name) */
+            audio_on_sound(SND_GENERIC_PLAY, "C01a_name", 0);
+            push_toast("voice test: C01a_name");
+        }
         return;
     }
     if (!strcmp(p, "S_RCLICK")) {
@@ -2019,6 +2034,7 @@ static void system_activate(const SysHit *h) {
         if (row >= 0 && row < 4) g_set_mes_confirm[row] = col ? 1 : 0;
     } else if (!strcmp(p, "S_VP_SOUND_DOWN")) {
         if (row >= 0 && row < 3) g_set_vp_snd[row] = col ? 1 : 0;
+        audio_apply_user_volumes();
     } else if (!strcmp(p, "S_E_SPOT_I")) {
         g_set_espot[0] = col;
     } else if (!strcmp(p, "S_E_SPOT_F")) {
@@ -2106,6 +2122,7 @@ static void system_click(float mx, float my) {
                 int val = (int)((mx - h->x) * 100.0f / (float)(h->w > 0 ? h->w : 1));
                 int idx = h->row;
                 if (idx >= 0 && idx < 8) g_set_chara_vol[idx] = val;
+                audio_apply_user_volumes();
                 settings_save();
             } else {
                 system_activate(h);
@@ -3250,12 +3267,21 @@ static void confirm_open(int kind) {
     if (g_confirm_kind) return;
     g_confirm_kind = kind;
     g_confirm_press = -1;
+    g_confirm_slot = 0;
+    g_confirm_action = 0;
     g_side_pressed = 0;
     if (getenv("SIM_TRACE")) fprintf(stderr, "[confirm] open kind=%d\n", kind);
+}
+static void confirm_open_action(int kind, int slot, int action) {
+    if (g_confirm_kind) return;
+    confirm_open(kind);
+    g_confirm_slot = slot;
+    g_confirm_action = action;
 }
 static void confirm_no(void) {
     if (getenv("SIM_TRACE")) fprintf(stderr, "[confirm] NO kind=%d\n", g_confirm_kind);
     g_confirm_kind = 0;
+    g_confirm_action = 0;
     g_confirm_press = -1;
     g_mouse_down = 0;
 }
@@ -3267,11 +3293,19 @@ static void confirm_yes(void) {
     g_mouse_down = 0;
     if (kind == 2) g_want_title = 1;
     else if (kind == 1) g_want_exit = 1;
+    else if (kind == 3 || kind == 4 || kind == 5) {
+        g_pending_action = g_confirm_action;
+        g_pending_slot = g_confirm_slot;
+    }
+    g_confirm_action = 0;
 }
 static void draw_confirm_dialog(void) {
     int mx0, my0, bx, by, bw, bh, nx;
     confirm_layout(&mx0, &my0, &bx, &by, &bw, &bh, &nx);
-    const char *base = (g_confirm_kind == 2) ? "sys_message_base_02" : "sys_message_base_01";
+    const char *base = "sys_message_base_01";
+    if (g_confirm_kind == 2) base = "sys_message_base_02";
+    else if (g_confirm_kind == 3) base = "sys_message_base_03";
+    else if (g_confirm_kind == 4 || g_confirm_kind == 5) base = "sys_message_base_04";
     draw_asset_in_canvas(base, 0, (float)mx0, (float)my0);
     UiTex *sheet = ui_tex_get(g_ren, "sys_message_button", 0);
     if (!sheet || !sheet->tex) return;
@@ -3325,12 +3359,20 @@ static void slot_ui_activate(int idx, Event *ev, int *have, int *sel,
     if (g_sl_open == 1) {
         if (g_sl_exists[idx] == 0) { push_toast("no data"); return; }
         if (g_sl_exists[idx] == 2) { push_toast("unsupported save format"); return; }
+        if (g_set_mes_confirm[1]) {
+            confirm_open_action(4, id, 2);
+            return;
+        }
         if (load_slot(id, ev, have, sel, auto_mode, skip_mode, ev_time, SDL_GetTicks()))
             slot_ui_close();
     } else {
         int can = (*have && ev && (ev->type == EV_TEXT || ev->type == EV_CHOICE ||
                                    ev->type == EV_WAIT || ev->type == EV_MENU));
         if (!can) { push_toast("cannot save here"); return; }
+        if (g_set_mes_confirm[0] && g_sl_exists[idx] != 0) {
+            confirm_open_action(3, id, 1);
+            return;
+        }
         if (save_slot(id, ev, *have, *sel)) {
             slots_reload();
             if (getenv("SIM_TRACE")) fprintf(stderr, "[slotui] saved slot=%d idx=%d\n", id, idx);
@@ -3573,13 +3615,33 @@ static void side_menu_click(void) {
     if (getenv("SIM_TRACE")) fprintf(stderr, "[menu] click %s\n", a);
 }
 
+static int quick_save_exists(void) {
+    char dat[720];
+    slot_paths(QUICK_SLOT, dat, sizeof(dat), NULL, 0);
+    FILE *f = fopen(dat, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    int ok = ftell(f) > 0;
+    fclose(f);
+    return ok;
+}
+
 static void ui_action(const char *action, Event *ev, int *have, int *sel,
                       int *auto_mode, int *skip_mode, Uint64 *ev_time, Uint64 now) {
     if (!action) return;
     if (strcasecmp(action, "QSAVE") == 0) {
-        save_slot(QUICK_SLOT, ev, *have, *sel);
+        if (save_slot(QUICK_SLOT, ev, *have, *sel)) {
+            if (g_set_mes_confirm[2]) {
+                g_sysnotice_kind = 6;
+                g_sysnotice_until = now + 1200;
+            }
+        }
     } else if (strcasecmp(action, "QLOAD") == 0) {
-        load_slot(QUICK_SLOT, ev, have, sel, auto_mode, skip_mode, ev_time, now);
+        if (g_set_mes_confirm[3] && quick_save_exists()) {
+            confirm_open_action(5, QUICK_SLOT, 3);
+        } else {
+            load_slot(QUICK_SLOT, ev, have, sel, auto_mode, skip_mode, ev_time, now);
+        }
     } else if (strcasecmp(action, "SKIP") == 0) {
         *skip_mode = !*skip_mode;
         if (*skip_mode) *auto_mode = 0;
@@ -4867,6 +4929,25 @@ int main(int argc, char **argv) {
             g_bg_kind = 0; g_trans_type = 0; g_fx_shown[0] = 0;
             g_log_n = 0; g_log_page = 0;
         }
+        if (g_pending_action) {
+            int pa = g_pending_action, ps = g_pending_slot;
+            g_pending_action = 0;
+            if (pa == 1) {
+                if (save_slot(ps, &ev, have, sel)) {
+                    slots_reload();
+                    if (getenv("SIM_TRACE"))
+                        fprintf(stderr, "[slotui] saved slot=%d (confirmed)\n", ps);
+                }
+            } else if (pa == 2 || pa == 3) {
+                if (load_slot(ps, &ev, &have, &sel, &auto_mode, &skip_mode,
+                              &ev_time, SDL_GetTicks())) {
+                    if (g_sl_open) slot_ui_close();
+                    if (getenv("SIM_TRACE"))
+                        fprintf(stderr, "[load] confirmed slot=%d kind=%s\n",
+                                ps, pa == 3 ? "quick" : "slot");
+                }
+            }
+        }
         {
             int wx = 0, wy = 0;
             if (vm_take_cursor_warp(&wx, &wy)) {
@@ -5286,6 +5367,17 @@ int main(int argc, char **argv) {
         charaview_open_sync();
         if (vm_charaview_active() || g_cv_open) draw_charaview();
         if (g_confirm_kind) draw_confirm_dialog();
+        if (g_sysnotice_kind == 6 && now < g_sysnotice_until) {
+            int mx0 = cfg_int("MESSAGE", "MES_POS_X", 450);
+            int my0 = cfg_int("MESSAGE", "MES_POS_Y", 267);
+            UiTex *nt = ui_tex_get(g_ren, "sys_message_base_06", 0);
+            if (nt && nt->tex)
+                ui_draw_scaled(nt, (float)mx0 + (float)nt->px,
+                               (float)(my0 + 60) + (float)nt->pt,
+                               (float)nt->w, (float)nt->h);
+        } else if (g_sysnotice_kind == 6) {
+            g_sysnotice_kind = 0;
+        }
         if (getenv("SIM_HUD")) {
         char hud[160];
         snprintf(hud, sizeof(hud), "%s  stack=%d  [SPACE] next  [A] auto  [ESC] quit  auto=%d skip=%d",
