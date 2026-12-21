@@ -4351,6 +4351,22 @@ static void draw_gallery(void) {
                 ui_draw_crop(nd, 0.0f, 0.0f, (float)nd->w, (float)nd->h,
                              (float)x1, (float)y1, (float)w, (float)h);
             }
+        } else if (tp == 22) {
+            /* STORY FLOW node: unlock is [HSC] seen table (script-driven:
+               loading any node script marks its [HSC] entry, as does
+               G50/0004; 100% button uses G50/0003).  Unseen -> notpassed
+               stamp overlay (asset[0]); seen -> colored crop from
+               flowmodeXX_on on hover. */
+            int seen = 0, total = 0;
+            vm_gallery_counts(i, &seen, &total);
+            if (!seen) {
+                if (nd && nd->tex)
+                    ui_draw_crop(nd, 0.0f, 0.0f, (float)nd->w, (float)nd->h,
+                                 (float)x1, (float)y1, (float)w, (float)h);
+            } else if (hov && on && on->tex) {
+                ui_draw_crop(on, (float)x1, (float)y1, (float)w, (float)h,
+                             (float)x1, (float)y1, (float)w, (float)h);
+            }
         } else if (tp == 0x1e) {
             const char *cur = audio_bgm_name();
             int playing = cur && cur[0] && strcmp(cur, nm) == 0;

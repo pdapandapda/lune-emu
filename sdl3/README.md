@@ -1227,3 +1227,33 @@ EXTRA 属于全屏自定义 UI：EXTRA 菜单（脚本 `view` 的 EV_MENU）、C
 - 实测（标题→EXTRA，鼠标依次移到顶 640,10 / 底 640,700 / 右 1250,360 截图）：
   EXTRA 菜单、CG GALLERY、MUSIC GALLERY、CHARACTER VIEWER 均只显示自身界面，
   无顶部横条/底部工具栏/右侧栏。
+
+## 2018 新作 STORY FLOW（ストーリーフロー回想）实现 (v3.38)
+
+- 入口：2018 版 EXTRA 菜单 `FLOW01`（`view` 脚本 token378 起），共 9 页
+  `flowmode01..09`，每页 `G40/003c` 给出 `notpassed,notpassed,flowmodeXX,flowmodeXX_on`，
+  `G40/0046` type `0x16`(22) 格为流程节点（x1,y1,x2,y2 + `"key,script"`）。
+- 反汇编官方 2018 exe（0x440300 画廊格 switch → type22 分支 0x440765）：
+  - 第一字段经 0x402750 按逗号切出后调用 `0x42e180` 查 `[HSC]` 已读表（对象
+    +0x1f605c 名字表 / +0x4f8 标志）；未通过则走 0x440740 画 `notpassed` 图章，
+    已通过则切第二字段注册 0x900110 场景重播对象。
+  - 2018 `[HSC]` 恰为 143 个流程节点脚本名（`00_01..09_15`），不再只是旧作 86 条；
+    原数据唯一不一致格 `"03_12,03_13"` 保持 key/target 分开处理；`00_04f` 是真实脚本名。
+  - 另一份独立 `flowchart` 脚本用 `G10/002a` 建菜单（`[type u16][count u16]base,sheet,`），
+    节点显隐条件读取 `$sta[11..153]`（主线 `90_01_opening`/`90_03_common`/`90_04_*`
+    顺序写 1，`$sta[11+n]` = 第 n 个节点）；`vm_official_restore()` 现保留系统级
+    `$sta`/`$sys` bank（槽存档不含这两个 bank，之前读档清零会丢流程进度）。
+- 引擎/前端：
+  - `G40/0046` type22 解析 `seen=seen_get_hsc(key)`；`G10/002a` 解析并重置菜单。
+  - `draw_gallery` type22：未解锁格叠加 `asset[0]`(notpassed 120x68) 图章；已解锁格
+    悬停从 `flowmodeXX_on` 裁切彩色高亮；点击未解锁被吞掉，已解锁把第二字段排入
+    `g_gal_scene`，由现有 `vm_call_script()` 重播并 `vm_replay_active()` 保持回想态。
+  - 脚本驱动解锁沿用既有机制：加载任何 `[HSC]` 脚本自动置位（`load_script`），
+    `G50/0004 [on][name]` 置/清，`G50/0003` 全开/全关；持久化到 `seen.dat` 与
+    savedata.000 `$hsc[2000]`。
+- 实测（完整 2018 GameData，`SIM_NOWAIT` 进标题→EXTRA→FLOW）：
+  - 空档 page1 24 格全部盖 `Not passed`；运行 `00_01` 后仅第 1 格解锁并持久化
+    （删掉 seen.dat 仅留 savedata.000 恢复仍 seen=1），悬停显示彩色；
+  - 点击第 2 格（未解锁）日志 `flow locked key=00_02` 并停留页面；点击第 1 格
+    日志 `flow replay key=00_01 script=00_01` → `[call] host -> 00_01` 进入场景，
+    黑屏后显示该节点旁白；所有 9 页 type22 构建正常（total=24/18/18/16/12/18/10/13/14）。

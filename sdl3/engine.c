@@ -1143,6 +1143,30 @@ static void parse_menu_on(Ins *in) {
         fprintf(stderr, "[menu] ON base=%s button=%s\n", g_menu_base, g_menu_button);
 }
 
+/* G10/0x2a: flow-mode menu creation used by the standalone "flowchart"
+   script: [type u16=1][count u16][base,button,] — same comma fields as
+   MENU_ON after the 4-byte header.  Resets items and defines the base/sheet. */
+static void parse_menu_create(Ins *in) {
+    uint8_t tmp[600];
+    uint32_t n = in->dlen < sizeof(tmp) - 1 ? in->dlen : (uint32_t)(sizeof(tmp) - 1);
+    for (uint32_t i = 0; i < n; i++) tmp[i] = nibswap(in->data[i]);
+    tmp[n] = 0;
+    if (n < 5) return;
+    menu_begin();
+    char *p = (char *)tmp + 4;
+    char base[64] = "", btn[64] = "";
+    next_field(&p, base, sizeof(base), 0);
+    next_field(&p, btn, sizeof(btn), 1);
+    char *tc = strchr(btn, ',');
+    if (tc) *tc = 0;
+    if (base[0]) snprintf(g_menu_base, sizeof(g_menu_base), "%s", base);
+    if (btn[0]) snprintf(g_menu_button, sizeof(g_menu_button), "%s", btn);
+    if (getenv("SIM_TRACE"))
+        fprintf(stderr, "[menu] CREATE type=%d count=%d base=%s button=%s\n",
+                tmp[0] | (tmp[1] << 8), tmp[2] | (tmp[3] << 8),
+                g_menu_base, g_menu_button);
+}
+
 /* G10/0x2b MENU_DEF: [type u8][flags u8][count u16] ",base,button,..." */
 static void parse_menu_def(Ins *in) {
     uint8_t tmp[600];
@@ -1633,6 +1657,21 @@ int vm_gallery_item(int i, int *type, int *x1, int *y1, int *x2, int *y2,
 const char *vm_gallery_asset(int i) {
     return (i >= 0 && i < 4) ? g_gal_assets[i] : "";
 }
+/* Story-flow type22 cells carry "key,script" (both fields normally equal;
+   one upstream cell has "03_12,03_13" so keep them separate). */
+static void flow_fields(const char *names, char *key, size_t kn, char *script, size_t sn) {
+    const char *c = names ? strchr(names, ',') : NULL;
+    if (!names) { key[0] = script[0] = 0; return; }
+    size_t kl = c ? (size_t)(c - names) : strlen(names);
+    if (kl >= kn) kl = kn - 1;
+    memcpy(key, names, kl); key[kl] = 0;
+    const char *t = c ? c + 1 : names;
+    size_t tl = strlen(t);
+    if (tl >= sn) tl = sn - 1;
+    memcpy(script, t, tl); script[tl] = 0;
+    if (!script[0]) snprintf(script, sn, "%s", key);
+}
+
 int vm_gallery_counts(int i, int *seen, int *total) {
     if (i < 0 || i >= g_gal_n) return 0;
     if (seen) *seen = g_gal_items[i].seen;
@@ -1656,6 +1695,24 @@ int vm_gallery_click(int mx, int my) {
         if (g->type == 10) {
             if (getenv("SIM_TRACE")) fprintf(stderr, "[gallery] click CG %s\n", g->names);
             return 1; /* fullscreen viewer pending a real reference capture */
+        }
+        if (g->type == 22) {
+            /* STORY FLOW node (view FLOW01..09): first field is the [HSC]
+               unlock key checked via exe 0x42e180; second field is the scene
+               script replayed by object 0x900110. */
+            char fkey[96], fscr[96];
+            flow_fields(g->names, fkey, sizeof(fkey), fscr, sizeof(fscr));
+            int seen = seen_get_hsc(fkey) ? 1 : 0;
+            g->seen = seen;
+            if (!seen) {
+                if (getenv("SIM_TRACE"))
+                    fprintf(stderr, "[gallery] flow locked key=%s script=%s\n", fkey, fscr);
+                return 1;
+            }
+            snprintf(g_gal_scene, sizeof(g_gal_scene), "%s", fscr);
+            if (getenv("SIM_TRACE"))
+                fprintf(stderr, "[gallery] flow replay key=%s script=%s\n", fkey, fscr);
+            return 1;
         }
         if (g->type == 20) {
             /* HSCENE entry: unlocked -> replay script by name (official
@@ -2278,7 +2335,7 @@ int vm_anim_deserialize(FILE *f) {
 #define MENU_BLOCK_MAGIC 0x554d4b4du  /* "MKMU" */
 
 static int menu_setup_op_is(uint16_t op) {
-    return op == 0x29 || op == 0x2b || op == 0x32 || op == 0x33 || op == 0x34;
+    return op == 0x29 || op == 0x2a || op == 0x2b || op == 0x32 || op == 0x33 || op == 0x34;
 }
 
 int vm_menu_serialize(FILE *f) {
@@ -2348,6 +2405,7 @@ void vm_menu_restore_fallback(void) {
     for (int k = j; k < g_ip; k++) {
         Ins *in = &g_cur->ins[k];
         if (in->op == 0x29) parse_menu_on(in);
+        else if (in->op == 0x2a) parse_menu_create(in);
         else if (in->op == 0x2b) parse_menu_def(in);
         else if (in->op == 0x32) parse_title_item(in);
         else if (in->op == 0x33) parse_menu_item33(in);
@@ -2877,6 +2935,7 @@ int vm_next(Event *ev) {
                 g_gal_active = 0; g_gal_yield = 0; g_gal_wait_mus = 0; g_gal_n = 0; g_gal_nav[0] = 0;
                 parse_menu_on(in);
             }
+            else if (in->op == 0x2a) { parse_menu_create(in); }
             else if (in->op == 0x2b) { parse_menu_def(in); }
             else if (in->op == 0x32) { parse_title_item(in); }
             else if (in->op == 0x33) { parse_menu_item33(in); }
@@ -2966,6 +3025,14 @@ int vm_next(Event *ev) {
                         if (getenv("SIM_TRACE"))
                             fprintf(stderr, "[gallery] cell type20 (%d,%d)-(%d,%d) %s seen=%d\n",
                                     g->x1, g->y1, g->x2, g->y2, g->names, g->seen);
+                    } else if (g->type == 22) {
+                        char fkey[96], fscr[96];
+                        flow_fields(g->names, fkey, sizeof(fkey), fscr, sizeof(fscr));
+                        g->seen = seen_get_hsc(fkey) ? 1 : 0;
+                        g->total = 1;
+                        if (getenv("SIM_TRACE"))
+                            fprintf(stderr, "[gallery] cell type22 (%d,%d)-(%d,%d) key=%s script=%s seen=%d\n",
+                                    g->x1, g->y1, g->x2, g->y2, fkey, fscr, g->seen);
                     } else if (g->type == 0x1e || g->type == 0x1f) {
                         if (getenv("SIM_TRACE"))
                             fprintf(stderr, "[gallery] cell type%d (%d,%d)-(%d,%d) %s\n",
@@ -3338,8 +3405,10 @@ int vm_official_restore(const unsigned char *buf, uint32_t len,
     memset(g_vars[0], 0, (size_t)g_vbank_size[0]);
     memcpy(g_vars[1], buf + 0x190, (size_t)g_vbank_size[1]);
     memcpy(g_vars[2], buf + 0x290, (size_t)g_vbank_size[2]);
-    memset(g_vars[3], 0, (size_t)g_vbank_size[3]);
-    memset(g_vars[4], 0, (size_t)g_vbank_size[4]);
+    /* $sta (bank 4) and $sys (bank 5) are global system-save banks
+       (savedata.000 offsets 0x000/0x100); slot saves do not contain them,
+       so preserve the values loaded by sysdata_load().  Story-flow progress
+       keys live in $sta[11..153] and must survive loading any slot. */
 
     g_cur = cur;
     g_ip = ip;
